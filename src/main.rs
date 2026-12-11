@@ -751,6 +751,10 @@ async fn stop_clone(app: &Arc<App>, clone_id: i64) {
 }
 
 async fn poll(app: Arc<App>, bot: Bot, kind: BotKind) {
+    // Polling mode: clear any webhook left by a previous deployment.
+    let _ = bot
+        .call("deleteWebhook", json!({ "drop_pending_updates": false }))
+        .await;
     let mut offset: i64 = 0;
     loop {
         let body = json!({
