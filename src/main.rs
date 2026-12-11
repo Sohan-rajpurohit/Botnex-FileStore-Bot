@@ -113,13 +113,13 @@ fn random_code(len: usize) -> String {
 // Inline keyboard builders ---------------------------------------------------
 
 fn cb(text: &str, data: &str) -> Value {
-    json!({ "text": sc(text), "callback_data": data })
+    json!({ "text": text.to_uppercase(), "callback_data": data, "style": "success" })
 }
 fn cb_style(text: &str, data: &str, style: &str) -> Value {
-    json!({ "text": sc(text), "callback_data": data, "style": style })
+    json!({ "text": text.to_uppercase(), "callback_data": data, "style": style })
 }
 fn url_btn(text: &str, url: &str) -> Value {
-    json!({ "text": sc(text), "url": url })
+    json!({ "text": text.to_uppercase(), "url": url, "style": "success" })
 }
 fn kb(rows: Vec<Vec<Value>>) -> Value {
     json!({ "inline_keyboard": rows })
@@ -574,21 +574,12 @@ struct App {
 
 impl App {
     fn home_screen(&self, user: &Value, kind: BotKind, main_username: &str) -> (String, Value) {
-        let text = match kind {
-            BotKind::Main => format!(
-                "Hello {} ✨\n\nI am a permanent File Store bot. Create your own \
-                 clone bot and store files with shareable links — no coding \
-                 needed.\n\nTo know more, click the Help button.",
-                mention(user)
-            ),
-            BotKind::Clone { .. } => format!(
-                "Hello {} ✨\n\nI am a permanent File Store bot.\n\
-                 To know more, click the Help button.",
-                mention(user)
-            ),
-        };
+        let text = format!(
+            "<blockquote>Hello {} ✨</blockquote>\n\n             <i>I am a permanent file store bot and users can access stored              messages by using a shareable link given by me</i>\n\n             <i>To know more click help button</i>",
+            mention(user)
+        );
         let create_row = match kind {
-            BotKind::Main => vec![cb_style("Create my own clone", "clone:new", "primary")],
+            BotKind::Main => vec![cb("Create my own clone", "clone:new")],
             BotKind::Clone { .. } => vec![url_btn(
                 "Create my own clone",
                 &format!("https://t.me/{main_username}?start=create"),
@@ -603,19 +594,8 @@ impl App {
     }
 
     fn help_screen(&self, kind: BotKind) -> (String, Value) {
-        let text = format!(
-            "<b>{}</b>\n\nCommands:\n\
-             /start — start the bot\n\
-             /genlink — store single or multiple messages (moderators only)\n\
-             /batch — store multiple messages from a channel (moderators only)\n\
-             /settings — your settings\n\n\
-             Moderator commands:\n\
-             /special_link — store multiple messages in an editable link\n\
-             /universal_link — link that works on all your clones\n\
-             /broadcast — broadcast a message\n\
-             /ban, /unban — ban or unban a user",
-            sc("Help")
-        );
+        let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random messages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a channel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links (moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get an editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that can be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to users.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
+            .to_string();
         let mut rows = vec![vec![cb("Settings", "settings")]];
         if kind == BotKind::Main {
             rows[0].push(cb("Stats", "stats"));
@@ -625,21 +605,19 @@ impl App {
     }
 
     fn about_screen(&self, bot: &Bot, kind: BotKind, main_username: &str) -> (String, Value) {
-        let text = match kind {
-            BotKind::Main => format!(
-                "<b>{}</b>\n\nBot: {}\nOwner: BotNex\nUpdates: @botnex_official\nVersion: {VERSION}",
-                sc("About"),
-                esc(&bot.name)
-            ),
-            BotKind::Clone { .. } => format!(
-                "<b>{}</b>\n\nBot: {}\nClone of: @{}\nUpdates: @botnex_official\n\
-                 Support: @{}\nVersion: {VERSION}",
-                sc("About"),
-                esc(&bot.name),
-                esc(main_username),
-                esc(&self.config.support_username)
-            ),
-        };
+        let _ = kind;
+        let _ = main_username;
+        let text = format!(
+            "✨ <b><u>ABOUT ME</u></b>\n\n             ☆ <i>MY NAME:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>MY OWNER:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>UPDATES:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>SUPPORT:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>VERSION:</i> <code>{VERSION}  [V0.1]</code>",
+            esc(&bot.username),
+            sc(&bot.name),
+            self.config.update_channel_url,
+            sc("BotNex"),
+            self.config.update_channel_url,
+            sc("BotNex Official"),
+            esc(&self.config.support_username),
+            sc("BotNex Support"),
+        );
         (text, kb(vec![vec![cb("Back", "menu:home")]]))
     }
 
@@ -674,7 +652,7 @@ impl App {
             .iter()
             .map(|c| vec![cb(&format!("@{}", c.username), &format!("clone:view:{}", c.id))])
             .collect();
-        rows.push(vec![cb_style("✚ Add clone", "clone:new", "primary")]);
+        rows.push(vec![cb("✚ Add clone", "clone:new")]);
         rows.push(vec![cb("Back", "settings")]);
         (text, kb(rows))
     }
@@ -894,7 +872,7 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 bot.send(
                     chat_id,
                     "Files are stored in clone bots, not here. Create your own clone first.",
-                    Some(kb(vec![vec![cb_style("Create my own clone", "clone:new", "primary")]])),
+                    Some(kb(vec![vec![cb("Create my own clone", "clone:new")]])),
                 )
                 .await?;
             }
@@ -925,7 +903,7 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 }
             }
         },
-        Some("batch" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
+        Some("batch" | "shortener" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
             bot.send(chat_id, "This feature is coming in a later update.", None).await?;
         }
         Some(_) => {

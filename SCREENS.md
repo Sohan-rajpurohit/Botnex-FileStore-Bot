@@ -5,8 +5,14 @@ Designed with the telegram-bot-ui skill: message text + inline buttons only.
 MVP = core only. Panels marked (later) are in the layout plan but ship
 in later versions.
 
-Font: small-caps Unicode (ꜰɪʟᴇ sᴛᴏʀᴇ ʙᴏᴛ style) for bot name, headings and button labels. Body text stays
+Font: small-caps Unicode (ꜰɪʟᴇ sᴛᴏʀᴇ ʙᴏᴛ style) for bot name and headings. Body text stays
 normal for readability. Sohan's order 2026-12-11: "Font bhi same rakhna".
+
+Reference style (Sohan's screenshots 2026-12-11, "Ese bana"): Start/Help use
+`<blockquote>` sections with italic body text; About uses ✨ ABOUT ME with
+☆ rows and linked small-caps values (BotNex branding, not the reference
+bot's). All buttons are CAPS labels with green (`success`) style, Delete
+stays red (`danger`).
 
 ## Main bot (Clone Manager — no file store here)
 
