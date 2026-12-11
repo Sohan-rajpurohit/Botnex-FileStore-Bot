@@ -1042,6 +1042,10 @@ struct App {
     update_semaphore: Arc<Semaphore>,
     /// Clone rows cached for webhook routing (DB stays source of truth).
     clone_cache: RwLock<HashMap<i64, CloneRow>>,
+    /// Users already recorded this run: skips a DB write on every update,
+    /// so a remote MongoDB never adds latency to replies.
+    seen_users: Mutex<HashSet<i64>>,
+    seen_clone_users: Mutex<HashSet<(i64, i64)>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,9 +1552,21 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
     let chat_id = msg["chat"]["id"].as_i64().unwrap_or(0);
     let user = &msg["from"];
     let user_id = user["id"].as_i64().unwrap_or(0);
-    app.db.upsert_user(user).await;
+    {
+        let mut seen = app.seen_users.lock().await;
+        if seen.len() > 100_000 { seen.clear(); }
+        if seen.insert(user_id) {
+            drop(seen);
+            app.db.upsert_user(user).await;
+        }
+    }
     if let BotKind::Clone { clone_id, .. } = kind {
-        app.db.touch_clone_user(clone_id, user_id).await;
+        let mut seen = app.seen_clone_users.lock().await;
+        if seen.len() > 100_000 { seen.clear(); }
+        if seen.insert((clone_id, user_id)) {
+            drop(seen);
+            app.db.touch_clone_user(clone_id, user_id).await;
+        }
     }
 
     let text = msg["text"].as_str().unwrap_or("").trim().to_string();
@@ -2082,6 +2098,8 @@ async fn main() -> Result<()> {
         supervisor_tx,
         update_semaphore: Arc::new(Semaphore::new(512)),
         clone_cache: RwLock::new(HashMap::new()),
+        seen_users: Mutex::new(HashSet::new()),
+        seen_clone_users: Mutex::new(HashSet::new()),
     });
     tokio::spawn(supervisor(app.clone(), supervisor_rx));
 
