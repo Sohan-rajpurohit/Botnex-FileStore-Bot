@@ -575,8 +575,9 @@ struct App {
 impl App {
     fn home_screen(&self, user: &Value, kind: BotKind, main_username: &str) -> (String, Value) {
         let text = format!(
-            "<blockquote>Hello {} ✨</blockquote>\n\n             <i>I am a permanent file store bot and users can access stored              messages by using a shareable link given by me</i>\n\n             <i>To know more click help button</i>",
-            mention(user)
+            "<blockquote>Hello {} ✨</blockquote>\n\n<i>{}</i>\n\n<i>To know more click help button</i>",
+            mention(user),
+            "I am a permanent file store bot and users can\naccess stored messages by using a shareable link\ngiven by me".replace(' ', "\u{a0}")
         );
         let create_row = match kind {
             BotKind::Main => vec![cb("Create my own clone", "clone:new")],
@@ -595,7 +596,7 @@ impl App {
 
     fn help_screen(&self, kind: BotKind) -> (String, Value) {
         let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random\nmessages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a\nchannel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links\n(moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get\nan editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that\ncan be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to\nusers.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
-            .to_string();
+            .replace(' ', "\u{a0}");
         let mut rows = vec![vec![cb("Settings", "settings")]];
         if kind == BotKind::Main {
             rows[0].push(cb("Stats", "stats"));
