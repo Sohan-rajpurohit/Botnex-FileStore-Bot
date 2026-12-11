@@ -1,9 +1,16 @@
 # BotNex FileStore Bot
 
-Open-source Telegram File Store bot written in **Rust**, by BotNex.
+Open-source Telegram File Store bot written in **Rust**, by Purohit_Bots.
 
 Create your own File Store bot from a BotFather token — no coding needed.
 The main bot is only a **Clone Manager**; the file store lives in your clone.
+
+## Try the live bot
+
+🤖 **[@Files_Store_botbot](https://t.me/Files_Store_botbot)** — the official live bot.
+Open it and create your own clone in seconds.
+
+📢 Updates: [@Purohit_Bots](https://t.me/Purohit_Bots)
 
 ## How it works
 
