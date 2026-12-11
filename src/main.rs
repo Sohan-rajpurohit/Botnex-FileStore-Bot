@@ -68,9 +68,9 @@ impl Config {
             database_path: std::env::var("DATABASE_PATH")
                 .unwrap_or_else(|_| "filestore.db".into()),
             update_channel_url: std::env::var("UPDATE_CHANNEL_URL")
-                .unwrap_or_else(|_| "https://t.me/botnex_official".into()),
+                .unwrap_or_else(|_| "https://t.me/Purohit_Bots".into()),
             support_username: std::env::var("SUPPORT_USERNAME")
-                .unwrap_or_else(|_| "botnex_official".into()),
+                .unwrap_or_else(|_| "Purohit_Bots_Support".into()),
             mongodb_uri: std::env::var("MONGODB_URI").ok().filter(|v| !v.trim().is_empty()),
             mongodb_db: std::env::var("MONGODB_DB")
                 .unwrap_or_else(|_| "BotnexFileStore".into()),
@@ -259,18 +259,30 @@ impl Bot {
         let _ = self.call("answerCallbackQuery", body).await;
     }
 
-    async fn set_commands(&self, commands: &[(&str, &str)]) {
+    async fn set_commands(&self, commands: &[(&str, &str)], owner_chat: Option<i64>) {
         // Clear command lists left by a previous bot version in every
         // scope first, otherwise stale commands keep showing in the menu.
-        for scope in [
-            "default",
-            "all_private_chats",
-            "all_group_chats",
-            "all_chat_administrators",
-        ] {
+        let mut scopes = vec![
+            json!({ "type": "default" }),
+            json!({ "type": "all_private_chats" }),
+            json!({ "type": "all_group_chats" }),
+            json!({ "type": "all_chat_administrators" }),
+        ];
+        if let Some(chat_id) = owner_chat {
+            scopes.push(json!({ "type": "chat", "chat_id": chat_id }));
+        }
+        for scope in scopes {
             let _ = self
-                .call("deleteMyCommands", json!({ "scope": { "type": scope } }))
+                .call("deleteMyCommands", json!({ "scope": scope }))
                 .await;
+            for lang in ["en", "hi"] {
+                let _ = self
+                    .call(
+                        "deleteMyCommands",
+                        json!({ "scope": scope, "language_code": lang }),
+                    )
+                    .await;
+            }
         }
         let list: Vec<Value> = commands
             .iter()
@@ -1149,11 +1161,11 @@ impl App {
             esc(&bot.username),
             sc(&bot.name),
             self.config.update_channel_url,
-            sc("BotNex"),
+            sc("Purohit_Bots"),
             self.config.update_channel_url,
-            sc("BotNex Official"),
+            sc("Purohit_Bots"),
             esc(&self.config.support_username),
-            sc("BotNex Support"),
+            sc("Purohit_Bots Support"),
         );
         (text, kb(vec![vec![cb("Back", "menu:home")]]))
     }
@@ -1293,12 +1305,15 @@ async fn start_clone_inner(
     let token = decrypt_token(&app.config.encryption_key, &row.token_enc)?;
     let mut bot = Bot::new(token, app.http.clone());
     bot.get_me().await.context("clone token check failed")?;
-    bot.set_commands(&[
-        ("start", "Start the bot"),
-        ("genlink", "Store files and get a shareable link"),
-        ("settings", "Your settings"),
-        ("help", "Help"),
-    ])
+    bot.set_commands(
+        &[
+            ("start", "Start the bot"),
+            ("genlink", "Store files and get a shareable link"),
+            ("settings", "Your settings"),
+            ("help", "Help"),
+        ],
+        Some(row.owner_id),
+    )
     .await;
     app.clone_cache.write().await.insert(row.id, row.clone());
     if let Some(base) = &app.config.webhook_base_url {
@@ -2127,11 +2142,14 @@ async fn main() -> Result<()> {
         me["id"].as_i64().unwrap_or(0)
     );
     main_bot
-        .set_commands(&[
-            ("start", "Start the bot"),
-            ("settings", "Your settings"),
-            ("help", "Help"),
-        ])
+        .set_commands(
+            &[
+                ("start", "Start the bot"),
+                ("settings", "Your settings"),
+                ("help", "Help"),
+            ],
+            Some(app.config.owner_id),
+        )
         .await;
 
     // Bring every saved clone back online.
