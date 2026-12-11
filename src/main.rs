@@ -41,6 +41,7 @@ struct Config {
     mongodb_db: String,
     webhook_base_url: Option<String>,
     webhook_port: u16,
+    log_channel: Option<i64>,
 }
 
 impl Config {
@@ -78,6 +79,9 @@ impl Config {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(|v| v.trim_end_matches('/').to_string()),
+            log_channel: std::env::var("LOG_CHANNEL")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             webhook_port: std::env::var("WEBHOOK_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -401,6 +405,12 @@ impl SqliteDb {
                  user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL);",
         )?;
         Ok(Self(Mutex::new(conn)))
+    }
+
+    async fn user_exists(&self, id: i64) -> bool {
+        let conn = self.0.lock().await;
+        conn.query_row("SELECT 1 FROM users WHERE id = ?1", params![id], |_| Ok(()))
+            .is_ok()
     }
 
     async fn upsert_user(&self, user: &Value) {
@@ -729,6 +739,16 @@ impl MongoDb {
         self.db.collection(name)
     }
 
+    async fn user_exists(&self, id: i64) -> bool {
+        use mongodb::bson::doc;
+        self.coll("users")
+            .find_one(doc! { "_id": id })
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     async fn upsert_user(&self, user: &Value) {
         use mongodb::bson::doc;
         let id = user["id"].as_i64().unwrap_or(0);
@@ -990,6 +1010,7 @@ impl Db {
         }
     }
     delegate!(upsert_user, (), user: &Value);
+    delegate!(user_exists, bool, id: i64);
     delegate!(user_count, i64,);
     delegate!(insert_clone, Result<i64>, owner_id: i64, bot_id: i64, username: &str, name: &str, token_enc: &str);
     delegate!(clone_by_bot_id, Option<CloneRow>, bot_id: i64);
@@ -1077,6 +1098,17 @@ struct App {
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// Fire-and-forget log message to the main bot's log channel.
+    fn log_main(&self, text: String) {
+        let Some(channel) = self.config.log_channel else { return };
+        let bot = Bot::new(self.config.main_token.clone(), self.http.clone());
+        tokio::spawn(async move {
+            if let Err(e) = bot.send(channel, &text, None).await {
+                eprintln!("log channel send failed: {e:#}");
+            }
+        });
+    }
+
     fn home_screen(&self, user: &Value, kind: BotKind, main_username: &str) -> (String, Value) {
         let text = format!(
             "<blockquote>Hello {} ✨</blockquote>\n\n<i>{}</i>\n\n<i>To know more click help button</i>",
@@ -1584,6 +1616,14 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
         if seen.len() > 100_000 { seen.clear(); }
         if seen.insert(user_id) {
             drop(seen);
+            if kind == BotKind::Main && !app.db.user_exists(user_id).await {
+                app.log_main(format!(
+                    "🆕 <b>New user</b>\nName: {}\nUsername: @{}\nID: <code>{}</code>",
+                    esc(user["first_name"].as_str().unwrap_or("-")),
+                    esc(user["username"].as_str().unwrap_or("-")),
+                    user_id
+                ));
+            }
             app.db.upsert_user(user).await;
         }
     }
@@ -1840,6 +1880,12 @@ async fn create_clone_from_token(
         return Ok(());
     }
 
+    app.log_main(format!(
+        "🤖 <b>New clone created</b>\nClone: @{} ({})\nOwner ID: <code>{}</code>",
+        esc(&row.username),
+        esc(&row.name),
+        user_id
+    ));
     bot.send(
         chat_id,
         &format!(
@@ -1975,6 +2021,11 @@ async fn handle_callback(
             if let Some(clone) = owned_clone(app, &data, user_id).await {
                 stop_clone(app, clone.id).await;
                 app.db.delete_clone(clone.id).await;
+                app.log_main(format!(
+                    "🗑 <b>Clone deleted</b>\nClone: @{}\nOwner ID: <code>{}</code>",
+                    esc(&clone.username),
+                    user_id
+                ));
                 let (text, keyboard) = app.manage_clones_screen(user_id).await;
                 bot.edit(
                     chat_id,
