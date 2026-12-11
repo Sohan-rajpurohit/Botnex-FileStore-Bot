@@ -126,21 +126,6 @@ fn kb(rows: Vec<Vec<Value>>) -> Value {
 }
 
 
-/// Replace spaces outside HTML tags with non-breaking spaces. Justified
-/// chat themes stretch normal spaces into big gaps; NBSP cannot stretch.
-fn nbsp_outside_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for c in text.chars() {
-        match c {
-            '<' => { in_tag = true; out.push(c); }
-            '>' => { in_tag = false; out.push(c); }
-            ' ' if !in_tag => out.push('\u{a0}'),
-            _ => out.push(c),
-        }
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Telegram Bot API client (raw HTTPS, no framework lock-in)
@@ -190,7 +175,7 @@ impl Bot {
 
     async fn send(&self, chat_id: i64, text: &str, keyboard: Option<Value>) -> Result<Value> {
         let mut body = json!({
-            "chat_id": chat_id, "text": nbsp_outside_tags(text), "parse_mode": "HTML",
+            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = keyboard {
@@ -208,7 +193,7 @@ impl Bot {
     ) -> Result<()> {
         let mut body = json!({
             "chat_id": chat_id, "message_id": message_id,
-            "text": nbsp_outside_tags(text), "parse_mode": "HTML",
+            "text": text, "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = &keyboard {
@@ -594,7 +579,7 @@ impl App {
         let text = format!(
             "<blockquote>Hello {} ✨</blockquote>\n\n<i>{}</i>\n\n<i>To know more click help button</i>",
             mention(user),
-            "I am a permanent file store bot and users can\naccess stored messages by using a shareable link\ngiven by me".replace(' ', "\u{a0}")
+            "I am a permanent file store bot and users can\naccess stored messages by using a shareable link\ngiven by me"
         );
         let create_row = match kind {
             BotKind::Main => vec![cb("Create my own clone", "clone:new")],
@@ -613,13 +598,13 @@ impl App {
 
     fn help_screen(&self, kind: BotKind) -> (String, Value) {
         let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random\nmessages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a\nchannel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links\n(moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get\nan editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that\ncan be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to\nusers.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
-            .replace(' ', "\u{a0}");
+            ;
         let mut rows = vec![vec![cb("Settings", "settings")]];
         if kind == BotKind::Main {
             rows[0].push(cb("Stats", "stats"));
         }
         rows.push(vec![cb("Back", "menu:home")]);
-        (text, kb(rows))
+        (text.to_string(), kb(rows))
     }
 
     fn about_screen(&self, bot: &Bot, kind: BotKind, main_username: &str) -> (String, Value) {
