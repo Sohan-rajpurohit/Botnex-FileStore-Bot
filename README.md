@@ -66,3 +66,9 @@ docker run --env-file .env -v filestore-data:/app/data botnex-filestore-bot
 
 - [`DESIGN.md`](DESIGN.md) — architecture and scope
 - [`SCREENS.md`](SCREENS.md) — every bot screen (message text + buttons)
+
+## License
+
+[AGPL-3.0](LICENSE) © Sohan Rajpurohit. If you run a modified version of
+this bot as a service, you must make your source code available under the
+same license.

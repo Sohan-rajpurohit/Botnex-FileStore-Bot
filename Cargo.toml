@@ -2,7 +2,8 @@
 name = "botnex-filestore-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Open-source Rust Telegram File Store bot with a clone manager, by BotNex"
+description = "Open-source Rust Telegram File Store bot with a clone manager, by Purohit_Bots"
+license = "AGPL-3.0-only"
 
 [dependencies]
 aes-gcm = "0.10"
