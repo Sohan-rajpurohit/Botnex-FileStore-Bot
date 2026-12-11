@@ -260,6 +260,18 @@ impl Bot {
     }
 
     async fn set_commands(&self, commands: &[(&str, &str)]) {
+        // Clear command lists left by a previous bot version in every
+        // scope first, otherwise stale commands keep showing in the menu.
+        for scope in [
+            "default",
+            "all_private_chats",
+            "all_group_chats",
+            "all_chat_administrators",
+        ] {
+            let _ = self
+                .call("deleteMyCommands", json!({ "scope": { "type": scope } }))
+                .await;
+        }
         let list: Vec<Value> = commands
             .iter()
             .map(|(c, d)| json!({ "command": c, "description": d }))
