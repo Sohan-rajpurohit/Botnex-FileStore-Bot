@@ -99,7 +99,7 @@ fn esc(text: &str) -> String {
 fn mention(user: &Value) -> String {
     let id = user["id"].as_i64().unwrap_or(0);
     let name = user["first_name"].as_str().unwrap_or("there");
-    format!("<a href=\"tg://user?id={id}\">{}</a>", esc(name))
+    format!("<a href=\"tg://user?id={id}\">{}</a>", esc(&sc(name)))
 }
 
 fn random_code(len: usize) -> String {
@@ -113,13 +113,13 @@ fn random_code(len: usize) -> String {
 // Inline keyboard builders ---------------------------------------------------
 
 fn cb(text: &str, data: &str) -> Value {
-    json!({ "text": text.to_uppercase(), "callback_data": data, "style": "success" })
+    json!({ "text": sc(text), "callback_data": data })
 }
 fn cb_style(text: &str, data: &str, style: &str) -> Value {
-    json!({ "text": text.to_uppercase(), "callback_data": data, "style": style })
+    json!({ "text": sc(text), "callback_data": data, "style": style })
 }
 fn url_btn(text: &str, url: &str) -> Value {
-    json!({ "text": text.to_uppercase(), "url": url, "style": "success" })
+    json!({ "text": sc(text), "url": url })
 }
 fn kb(rows: Vec<Vec<Value>>) -> Value {
     json!({ "inline_keyboard": rows })
@@ -594,7 +594,7 @@ impl App {
     }
 
     fn help_screen(&self, kind: BotKind) -> (String, Value) {
-        let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random messages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a channel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links (moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get an editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that can be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to users.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
+        let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random\nmessages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a\nchannel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links\n(moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get\nan editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that\ncan be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to\nusers.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
             .to_string();
         let mut rows = vec![vec![cb("Settings", "settings")]];
         if kind == BotKind::Main {
@@ -608,7 +608,7 @@ impl App {
         let _ = kind;
         let _ = main_username;
         let text = format!(
-            "✨ <b><u>ABOUT ME</u></b>\n\n             ☆ <i>MY NAME:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>MY OWNER:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>UPDATES:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>SUPPORT:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>VERSION:</i> <code>{VERSION}  [V0.1]</code>",
+            "✨ <b><u>ABOUT ME</u></b>\n\n             ☆ <i>MY NAME:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>MY OWNER:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>UPDATES:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>SUPPORT:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>VERSION:</i> {VERSION}  [V0.1]",
             esc(&bot.username),
             sc(&bot.name),
             self.config.update_channel_url,
@@ -935,7 +935,7 @@ fn genlink_counter_screen(count: usize, paused: bool) -> (String, Value) {
         cb("Pause", "genlink:pause")
     };
     let keyboard = kb(vec![
-        vec![cb_style("Generate link", "genlink:generate", "success")],
+        vec![cb("Generate link", "genlink:generate")],
         vec![cb("Cancel", "genlink:cancel"), pause_btn],
     ]);
     (text, keyboard)
