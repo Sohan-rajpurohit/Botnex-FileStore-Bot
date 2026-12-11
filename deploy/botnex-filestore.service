@@ -1,0 +1,17 @@
+[Unit]
+Description=BotNex FileStore Bot (clone manager + file store clones)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/home/azureuser/botnex-filestore
+EnvironmentFile=/home/azureuser/botnex-filestore/.env
+ExecStart=/home/azureuser/botnex-filestore/botnex-filestore-bot
+Restart=always
+RestartSec=3
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

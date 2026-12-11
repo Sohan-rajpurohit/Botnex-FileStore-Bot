@@ -1240,6 +1240,35 @@ fn webhook_secret(app: &App, id: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
+
+/// setWebhook with retries: Telegram's resolver can flap on a new
+/// subdomain for a few minutes after the DNS record is created.
+async fn set_webhook_retry(bot: &Bot, url: String, secret: String, max_conn: u64) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match bot
+            .call(
+                "setWebhook",
+                json!({
+                    "url": url,
+                    "secret_token": secret,
+                    "allowed_updates": ["message", "callback_query"],
+                    "max_connections": max_conn,
+                }),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                eprintln!("setWebhook attempt {} failed: {e:#}", attempt + 1);
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("setWebhook failed")))
+}
+
 async fn start_clone_inner(
     app: &Arc<App>,
     row: &CloneRow,
@@ -1259,14 +1288,11 @@ async fn start_clone_inner(
     if let Some(base) = &app.config.webhook_base_url {
         // Webhook mode: Telegram pushes updates to one shared HTTPS server.
         // Thousands of clones = one server, no per-clone long polling.
-        bot.call(
-            "setWebhook",
-            json!({
-                "url": format!("{base}/webhook/{}", row.id),
-                "secret_token": webhook_secret(app, &row.id.to_string()),
-                "allowed_updates": ["message", "callback_query"],
-                "max_connections": 40,
-            }),
+        set_webhook_retry(
+            &bot,
+            format!("{base}/webhook/{}", row.id),
+            webhook_secret(app, &row.id.to_string()),
+            40,
         )
         .await
         .context("setWebhook failed")?;
@@ -2089,18 +2115,14 @@ async fn main() -> Result<()> {
 
     if let Some(base) = &app.config.webhook_base_url {
         println!("mode: webhook ({base})");
-        main_bot
-            .call(
-                "setWebhook",
-                json!({
-                    "url": format!("{base}/webhook/main"),
-                    "secret_token": webhook_secret(&app, "main"),
-                    "allowed_updates": ["message", "callback_query"],
-                    "max_connections": 100,
-                }),
-            )
-            .await
-            .context("main bot setWebhook failed")?;
+        set_webhook_retry(
+            &main_bot,
+            format!("{base}/webhook/main"),
+            webhook_secret(&app, "main"),
+            100,
+        )
+        .await
+        .context("main bot setWebhook failed")?;
         webhook_server(app, main_bot).await
     } else {
         println!("mode: polling (set WEBHOOK_BASE_URL for thousands of clones)");
