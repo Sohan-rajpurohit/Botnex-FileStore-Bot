@@ -125,6 +125,23 @@ fn kb(rows: Vec<Vec<Value>>) -> Value {
     json!({ "inline_keyboard": rows })
 }
 
+
+/// Replace spaces outside HTML tags with non-breaking spaces. Justified
+/// chat themes stretch normal spaces into big gaps; NBSP cannot stretch.
+fn nbsp_outside_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => { in_tag = true; out.push(c); }
+            '>' => { in_tag = false; out.push(c); }
+            ' ' if !in_tag => out.push('\u{a0}'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Telegram Bot API client (raw HTTPS, no framework lock-in)
 // ---------------------------------------------------------------------------
@@ -173,7 +190,7 @@ impl Bot {
 
     async fn send(&self, chat_id: i64, text: &str, keyboard: Option<Value>) -> Result<Value> {
         let mut body = json!({
-            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+            "chat_id": chat_id, "text": nbsp_outside_tags(text), "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = keyboard {
@@ -191,7 +208,7 @@ impl Bot {
     ) -> Result<()> {
         let mut body = json!({
             "chat_id": chat_id, "message_id": message_id,
-            "text": text, "parse_mode": "HTML",
+            "text": nbsp_outside_tags(text), "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = &keyboard {
@@ -639,13 +656,13 @@ impl App {
         let clones = self.db.clones_of(owner_id).await;
         let text = if clones.is_empty() {
             format!(
-                "<b>{}</b>\n\nYou have no clone yet. Add one to get your own \
+                "<b>{}</b>\n\nYou have no clone yet.\nAdd one to get your own \
                  File Store bot.",
                 sc("Manage clones")
             )
         } else {
             format!(
-                "<b>{}</b>\n\nTap a clone to customize it, or add a new one.",
+                "<b>{}</b>\n\nTap a clone to customize it,\nor add a new one.",
                 sc("Manage clones")
             )
         };
@@ -686,7 +703,7 @@ impl App {
             "<b>{}</b>\n\n1. Open @BotFather and create a new bot\n\
              2. Copy the token BotFather gives you\n\
              3. Send the token here\n\n\
-             That is all — your clone goes live instantly.\n\
+             That is all — your clone goes\nlive instantly.\n\
              🔒 Your token is stored encrypted.",
             sc("Create your clone")
         );
@@ -812,13 +829,13 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 if session.started.elapsed() > GENLINK_TTL {
                     sessions.remove(&key);
                     drop(sessions);
-                    bot.send(chat_id, "⌛ Your /genlink session expired. Send /genlink to start again.", None)
+                    bot.send(chat_id, "⌛ Your /genlink session expired.\nSend /genlink to start again.", None)
                         .await?;
                     return Ok(());
                 }
                 if session.paused {
                     drop(sessions);
-                    bot.send(chat_id, "⏸ Session is paused. Tap Resume to keep storing.", None)
+                    bot.send(chat_id, "⏸ Session is paused.\nTap Resume to keep storing.", None)
                         .await?;
                     return Ok(());
                 }
@@ -872,14 +889,14 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
             BotKind::Main => {
                 bot.send(
                     chat_id,
-                    "Files are stored in clone bots, not here. Create your own clone first.",
+                    "Files are stored in clone bots, not here.\nCreate your own clone first.",
                     Some(kb(vec![vec![cb("Create my own clone", "clone:new")]])),
                 )
                 .await?;
             }
             BotKind::Clone { clone_id, owner_id } => {
                 if user_id != owner_id {
-                    bot.send(chat_id, "Only the bot owner can store files here.", None).await?;
+                    bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
                     return Ok(());
                 }
                 app.genlink.lock().await.insert(
@@ -895,7 +912,7 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 let sent = bot
                     .send(
                         chat_id,
-                        &format!("Send me the messages you want to store.\n\n{text}"),
+                        &format!("Send me the messages you\nwant to store.\n\n{text}"),
                         Some(keyboard),
                     )
                     .await?;
@@ -905,10 +922,10 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
             }
         },
         Some("batch" | "shortener" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
-            bot.send(chat_id, "This feature is coming in a later update.", None).await?;
+            bot.send(chat_id, "This feature is coming in a\nlater update.", None).await?;
         }
         Some(_) => {
-            bot.send(chat_id, "Unknown command. Tap Help to see what I can do.", None).await?;
+            bot.send(chat_id, "Unknown command. Tap Help to\nsee what I can do.", None).await?;
         }
         None => {
             // Bare files/messages outside /genlink are ignored (SCREENS.md #15).
@@ -960,7 +977,7 @@ async fn deliver_link(
         _ => {
             bot.send(
                 chat_id,
-                "⚠️ This link is not valid. Ask the person who shared it for a fresh link.",
+                "⚠️ This link is not valid.\nAsk the person who shared it\nfor a fresh link.",
                 None,
             )
             .await?;
@@ -989,7 +1006,7 @@ async fn create_clone_from_token(
         async move {
             bot.send(
                 chat_id,
-                "⚠️ That token did not work. Copy the full token from @BotFather and send it again.",
+                "⚠️ That token did not work.\nCopy the full token from @BotFather\nand send it again.",
                 Some(kb(vec![vec![cb("Cancel", "flow:cancel")]])),
             )
             .await
@@ -1011,7 +1028,7 @@ async fn create_clone_from_token(
         bot.send(
             chat_id,
             &format!(
-                "⚠️ @{} is already a clone here. Send a token for a different bot.",
+                "⚠️ @{} is already a clone here.\nSend a token for a different bot.",
                 esc(&clone_bot.username)
             ),
             Some(kb(vec![vec![cb("My clone bot", "clone:list"), cb("Cancel", "flow:cancel")]])),
@@ -1033,7 +1050,7 @@ async fn create_clone_from_token(
         bot.send(
             chat_id,
             &format!(
-                "⚠️ @{} was saved but could not start. Open Manage Clones and tap Restart.",
+                "⚠️ @{} was saved but could not start.\nOpen Manage Clones and tap Restart.",
                 esc(&row.username)
             ),
             Some(kb(vec![vec![cb("My clone bot", "clone:list")]])),
@@ -1045,7 +1062,7 @@ async fn create_clone_from_token(
     bot.send(
         chat_id,
         &format!(
-            "✅ <b>{}</b>\n\n@{} is ready.\nOpen it and use /genlink to store your first files.",
+            "✅ <b>{}</b>\n\n@{} is ready.\nOpen it and use /genlink to store\nyour first files.",
             sc("Your clone is live"),
             esc(&row.username)
         ),
@@ -1191,7 +1208,7 @@ async fn handle_callback(
             bot.answer(callback_id, None, false).await;
             if let Some(clone) = owned_clone(app, &data, user_id).await {
                 let text = format!(
-                    "Delete @{}?\n\nIts links will stop working. This cannot be undone.",
+                    "Delete @{}?\n\nIts links will stop working.\nThis cannot be undone.",
                     esc(&clone.username)
                 );
                 let keyboard = kb(vec![vec![
