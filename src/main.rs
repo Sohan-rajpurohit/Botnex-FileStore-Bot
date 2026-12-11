@@ -127,6 +127,27 @@ fn kb(rows: Vec<Vec<Value>>) -> Value {
 
 
 
+
+/// Collapse runs of spaces outside HTML tags to a single space, so
+/// source-code indentation can never leak into a message as big gaps.
+fn gap_fix(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    let mut last_was_space = false;
+    for c in text.chars() {
+        match c {
+            '<' => { in_tag = true; last_was_space = false; out.push(c); }
+            '>' => { in_tag = false; out.push(c); }
+            ' ' if !in_tag => {
+                if !last_was_space { out.push(' '); }
+                last_was_space = true;
+            }
+            _ => { last_was_space = false; out.push(c); }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Telegram Bot API client (raw HTTPS, no framework lock-in)
 // ---------------------------------------------------------------------------
@@ -175,7 +196,7 @@ impl Bot {
 
     async fn send(&self, chat_id: i64, text: &str, keyboard: Option<Value>) -> Result<Value> {
         let mut body = json!({
-            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+            "chat_id": chat_id, "text": gap_fix(text), "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = keyboard {
@@ -193,7 +214,7 @@ impl Bot {
     ) -> Result<()> {
         let mut body = json!({
             "chat_id": chat_id, "message_id": message_id,
-            "text": text, "parse_mode": "HTML",
+            "text": gap_fix(text), "parse_mode": "HTML",
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(k) = &keyboard {
@@ -597,8 +618,42 @@ impl App {
     }
 
     fn help_screen(&self, kind: BotKind) -> (String, Value) {
-        let text = "<blockquote>🌵 <b>Help Menu</b></blockquote>\n\n            <blockquote><i>I am a permanent file store bot. you can store files             from your public channel without i am admin in there. Either your             channel or group is private first make me admin in there. Then you             can store your files by using below mentioned commands and you can             access stored files by using shareable link given by me</i></blockquote>\n\n            <blockquote>📚 <b><i>Available Commands:</i></b></blockquote>\n            <blockquote>➔ /start - <i>check i am alive.</i>\n            ➔ /genlink - <i>To store single or multiple random\nmessages (moderators only).</i>\n            ➔ /batch - <i>To store multiple messages from a\nchannel (moderators only).</i>\n            ➔ /shortener - <i>To shorten any shareable links\n(moderators only).</i>\n            ➔ /settings - <i>Customize Your settings as your need.</i></blockquote>\n\n            <blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>\n            <blockquote>➔ /special_link - <i>store multiple messages and get\nan editable link.</i>\n            ➔ /universal_link - <i>stores multiple messages that\ncan be accessed from any of your clones.</i>\n            ➔ /broadcast - <i>Broadcast a messages to\nusers.</i>\n            ➔ /ban - <i>ban a user.</i>\n            ➔ /unban - <i>unban a user.</i></blockquote>"
-            ;
+        let text = concat!(
+            "<blockquote>🌵 <b>Help Menu</b></blockquote>
+
+",
+            "<blockquote><i>I am a permanent file store bot. you can store files ",
+            "from your public channel without i am admin in there. Either your ",
+            "channel or group is private first make me admin in there. Then you ",
+            "can store your files by using below mentioned commands and you can ",
+            "access stored files by using shareable link given by me</i></blockquote>
+
+",
+            "<blockquote>📚 <b><i>Available Commands:</i></b></blockquote>
+",
+            "<blockquote>➔ /start - <i>check i am alive.</i>
+",
+            "➔ /genlink - <i>To store single or multiple random messages (moderators only).</i>
+",
+            "➔ /batch - <i>To store multiple messages from a channel (moderators only).</i>
+",
+            "➔ /shortener - <i>To shorten any shareable links (moderators only).</i>
+",
+            "➔ /settings - <i>Customize Your settings as your need.</i></blockquote>
+
+",
+            "<blockquote>🛡 <b><i>Moderators Commands:</i></b></blockquote>
+",
+            "<blockquote>➔ /special_link - <i>store multiple messages and get an editable link.</i>
+",
+            "➔ /universal_link - <i>stores multiple messages that can be accessed from any of your clones.</i>
+",
+            "➔ /broadcast - <i>Broadcast a messages to users.</i>
+",
+            "➔ /ban - <i>ban a user.</i>
+",
+            "➔ /unban - <i>unban a user.</i></blockquote>"
+        );
         let mut rows = vec![vec![cb("Settings", "settings")]];
         if kind == BotKind::Main {
             rows[0].push(cb("Stats", "stats"));
@@ -611,7 +666,17 @@ impl App {
         let _ = kind;
         let _ = main_username;
         let text = format!(
-            "✨ <b><u>ABOUT ME</u></b>\n\n             ☆ <i>MY NAME:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>MY OWNER:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>UPDATES:</i> <a href=\"{}\">{}</a>\n\n             ☆ <i>SUPPORT:</i> <a href=\"https://t.me/{}\">{}</a>\n\n             ☆ <i>VERSION:</i> {VERSION}  [V0.1]",
+            "✨ <b><u>ABOUT ME</u></b>
+
+☆ <i>MY NAME:</i> <a href=\"https://t.me/{}\">{}</a>
+
+☆ <i>MY OWNER:</i> <a href=\"{}\">{}</a>
+
+☆ <i>UPDATES:</i> <a href=\"{}\">{}</a>
+
+☆ <i>SUPPORT:</i> <a href=\"https://t.me/{}\">{}</a>
+
+☆ <i>VERSION:</i> {VERSION} [V0.1]",
             esc(&bot.username),
             sc(&bot.name),
             self.config.update_channel_url,
