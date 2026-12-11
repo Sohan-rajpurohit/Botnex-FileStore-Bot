@@ -23,6 +23,24 @@ never raw `file_id`s.
   voice, animation, sticker, video note), shareable links
 - One binary, SQLite database, polling mode — zero external services
 
+## Scale mode (thousands of users / clones)
+
+The same binary scales up with two env switches:
+
+- **MongoDB**: set `MONGODB_URI` (and optionally `MONGODB_DB`). Main bot
+  and all clones share one database; indexes keep clone/link lookups fast.
+  Without it, SQLite is used (zero setup for small self-hosts).
+- **Webhooks**: set `WEBHOOK_BASE_URL` to a public HTTPS URL routed to
+  `WEBHOOK_PORT` (TLS via Caddy/Nginx reverse proxy). Every clone gets its
+  own webhook path on one shared server — no per-clone long polling, which
+  is what makes thousands of clones practical.
+
+Also built in: multi-threaded runtime, concurrent update handling (bounded
+at 512 in flight), database-backed `/genlink` sessions (restart-safe,
+multi-instance safe), flood-wait (`retry_after`) handling, and a clone
+cache for webhook routing. Run multiple instances behind a load balancer
+with MongoDB + webhooks for horizontal scale.
+
 Coming later, one at a time: Force Sub, access token, special/universal
 links, `/batch`, broadcast, moderators, auto-delete, protect content,
 custom caption/button, link shortener.

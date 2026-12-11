@@ -19,12 +19,12 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const GENLINK_TTL: Duration = Duration::from_secs(5 * 60);
+const GENLINK_TTL_SECS: i64 = 5 * 60;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -37,6 +37,10 @@ struct Config {
     database_path: String,
     update_channel_url: String,
     support_username: String,
+    mongodb_uri: Option<String>,
+    mongodb_db: String,
+    webhook_base_url: Option<String>,
+    webhook_port: u16,
 }
 
 impl Config {
@@ -67,6 +71,17 @@ impl Config {
                 .unwrap_or_else(|_| "https://t.me/botnex_official".into()),
             support_username: std::env::var("SUPPORT_USERNAME")
                 .unwrap_or_else(|_| "botnex_official".into()),
+            mongodb_uri: std::env::var("MONGODB_URI").ok().filter(|v| !v.trim().is_empty()),
+            mongodb_db: std::env::var("MONGODB_DB")
+                .unwrap_or_else(|_| "BotnexFileStore".into()),
+            webhook_base_url: std::env::var("WEBHOOK_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim_end_matches('/').to_string()),
+            webhook_port: std::env::var("WEBHOOK_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8080),
         })
     }
 }
@@ -167,24 +182,32 @@ impl Bot {
 
     async fn call(&self, method: &str, body: Value) -> Result<Value> {
         let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
-        let resp: Value = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("{method} request failed"))?
-            .json()
-            .await
-            .with_context(|| format!("{method} response was not JSON"))?;
-        if resp["ok"].as_bool() == Some(true) {
-            Ok(resp["result"].clone())
-        } else {
-            Err(anyhow!(
+        for attempt in 0..2 {
+            let resp: Value = self
+                .http
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("{method} request failed: {}", e.without_url()))?
+                .json()
+                .await
+                .with_context(|| format!("{method} response was not JSON"))?;
+            if resp["ok"].as_bool() == Some(true) {
+                return Ok(resp["result"].clone());
+            }
+            // Flood wait: respect Telegram's retry_after once, then give up.
+            let retry_after = resp["parameters"]["retry_after"].as_u64().unwrap_or(0);
+            if attempt == 0 && retry_after > 0 && method != "getUpdates" {
+                tokio::time::sleep(Duration::from_secs(retry_after.min(60))).await;
+                continue;
+            }
+            return Err(anyhow!(
                 "{method}: {}",
                 resp["description"].as_str().unwrap_or("unknown error")
-            ))
+            ));
         }
+        unreachable!()
     }
 
     async fn get_me(&mut self) -> Result<Value> {
@@ -308,7 +331,7 @@ fn extract_payload(msg: &Value) -> Option<Value> {
 // Storage (SQLite, single file — zero setup for self-hosters)
 // ---------------------------------------------------------------------------
 
-struct Db(Mutex<Connection>);
+struct SqliteDb(Mutex<Connection>);
 
 #[derive(Clone)]
 struct CloneRow {
@@ -320,7 +343,7 @@ struct CloneRow {
     token_enc: String,
 }
 
-impl Db {
+impl SqliteDb {
     fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path).context("cannot open database")?;
         conn.execute_batch(
@@ -344,7 +367,14 @@ impl Db {
              CREATE TABLE IF NOT EXISTS link_items (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  code TEXT NOT NULL, position INTEGER NOT NULL, payload TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_link_items_code ON link_items(code);",
+             CREATE INDEX IF NOT EXISTS idx_link_items_code ON link_items(code);
+             CREATE TABLE IF NOT EXISTS genlink_sessions (
+                 clone_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                 items TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+                 counter_message_id INTEGER, expires_at INTEGER NOT NULL,
+                 PRIMARY KEY (clone_id, user_id));
+             CREATE TABLE IF NOT EXISTS awaiting_token (
+                 user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL);",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -535,6 +565,428 @@ fn row_to_clone(row: &rusqlite::Row) -> rusqlite::Result<CloneRow> {
 }
 
 // ---------------------------------------------------------------------------
+// Storage backends: SQLite (default, zero setup) or MongoDB (scale).
+// Main bot and all clones share one database; clone_id separates data.
+// ---------------------------------------------------------------------------
+
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl SqliteDb {
+    async fn set_awaiting(&self, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO awaiting_token (user_id, expires_at) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET expires_at=?2",
+            params![user_id, now_epoch() + 600],
+        );
+    }
+    async fn clear_awaiting(&self, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute("DELETE FROM awaiting_token WHERE user_id=?1", params![user_id]);
+    }
+    async fn is_awaiting(&self, user_id: i64) -> bool {
+        let conn = self.0.lock().await;
+        conn.query_row(
+            "SELECT 1 FROM awaiting_token WHERE user_id=?1 AND expires_at>?2",
+            params![user_id, now_epoch()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+    async fn genlink_get(&self, clone_id: i64, user_id: i64) -> Option<GenlinkSession> {
+        let conn = self.0.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT items, paused, counter_message_id, expires_at
+                 FROM genlink_sessions WHERE clone_id=?1 AND user_id=?2",
+                params![clone_id, user_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some(GenlinkSession {
+            items: serde_json::from_str(&row.0).unwrap_or_default(),
+            paused: row.1 != 0,
+            counter_message_id: row.2,
+            expires_at: row.3,
+        })
+    }
+    async fn genlink_put(&self, clone_id: i64, user_id: i64, s: &GenlinkSession) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO genlink_sessions
+                 (clone_id, user_id, items, paused, counter_message_id, expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(clone_id,user_id) DO UPDATE SET
+                 items=?3, paused=?4, counter_message_id=?5, expires_at=?6",
+            params![
+                clone_id,
+                user_id,
+                serde_json::to_string(&s.items).unwrap_or_else(|_| "[]".into()),
+                s.paused as i64,
+                s.counter_message_id,
+                s.expires_at
+            ],
+        );
+    }
+    async fn genlink_delete(&self, clone_id: i64, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM genlink_sessions WHERE clone_id=?1 AND user_id=?2",
+            params![clone_id, user_id],
+        );
+    }
+}
+
+// MongoDB backend -------------------------------------------------------------
+
+struct MongoDb {
+    db: mongodb::Database,
+}
+
+fn doc_to_clone(d: &mongodb::bson::Document) -> Option<CloneRow> {
+    Some(CloneRow {
+        id: d.get_i64("id").ok()?,
+        owner_id: d.get_i64("owner_id").ok()?,
+        bot_id: d.get_i64("bot_id").ok()?,
+        username: d.get_str("username").ok()?.to_string(),
+        name: d.get_str("name").ok()?.to_string(),
+        token_enc: d.get_str("token_enc").ok()?.to_string(),
+    })
+}
+
+impl MongoDb {
+    async fn open(uri: &str, db_name: &str) -> Result<Self> {
+        let client = mongodb::Client::with_uri_str(uri)
+            .await
+            .context("MongoDB connection failed")?;
+        let db = client.database(db_name);
+        // Indexes that keep thousands of clones/users fast.
+        use mongodb::{bson::doc, IndexModel};
+        let _ = db
+            .collection::<mongodb::bson::Document>("clones")
+            .create_index(IndexModel::builder().keys(doc! { "bot_id": 1 }).build())
+            .await;
+        let _ = db
+            .collection::<mongodb::bson::Document>("clones")
+            .create_index(IndexModel::builder().keys(doc! { "owner_id": 1 }).build())
+            .await;
+        let _ = db
+            .collection::<mongodb::bson::Document>("links")
+            .create_index(IndexModel::builder().keys(doc! { "clone_id": 1 }).build())
+            .await;
+        let _ = db
+            .collection::<mongodb::bson::Document>("link_items")
+            .create_index(
+                IndexModel::builder().keys(doc! { "code": 1, "position": 1 }).build(),
+            )
+            .await;
+        Ok(Self { db })
+    }
+
+    fn coll(&self, name: &str) -> mongodb::Collection<mongodb::bson::Document> {
+        self.db.collection(name)
+    }
+
+    async fn upsert_user(&self, user: &Value) {
+        use mongodb::bson::doc;
+        let id = user["id"].as_i64().unwrap_or(0);
+        let _ = self
+            .coll("users")
+            .update_one(
+                doc! { "_id": id },
+                doc! { "$set": {
+                    "first_name": user["first_name"].as_str().unwrap_or(""),
+                    "username": user["username"].as_str().unwrap_or(""),
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+
+    async fn user_count(&self) -> i64 {
+        self.coll("users").count_documents(mongodb::bson::doc! {}).await.unwrap_or(0) as i64
+    }
+
+    async fn insert_clone(
+        &self,
+        owner_id: i64,
+        bot_id: i64,
+        username: &str,
+        name: &str,
+        token_enc: &str,
+    ) -> Result<i64> {
+        use mongodb::bson::doc;
+        // Clone id = bot id: unique, stable, no counter needed at scale.
+        self.coll("clones")
+            .insert_one(doc! {
+                "_id": bot_id, "id": bot_id, "owner_id": owner_id, "bot_id": bot_id,
+                "username": username, "name": name, "token_enc": token_enc, "active": 1,
+            })
+            .await?;
+        Ok(bot_id)
+    }
+
+    async fn find_clone(&self, filter: mongodb::bson::Document) -> Option<CloneRow> {
+        let d = self.coll("clones").find_one(filter).await.ok().flatten()?;
+        doc_to_clone(&d)
+    }
+
+    async fn clone_by_bot_id(&self, bot_id: i64) -> Option<CloneRow> {
+        self.find_clone(mongodb::bson::doc! { "bot_id": bot_id }).await
+    }
+
+    async fn clone_by_id(&self, id: i64) -> Option<CloneRow> {
+        self.find_clone(mongodb::bson::doc! { "id": id }).await
+    }
+
+    async fn clones_where(&self, filter: mongodb::bson::Document) -> Vec<CloneRow> {
+        use futures_util::TryStreamExt;
+        let mut out = Vec::new();
+        if let Ok(mut cursor) = self.coll("clones").find(filter).await {
+            while let Ok(Some(d)) = cursor.try_next().await {
+                if let Some(c) = doc_to_clone(&d) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    async fn clones_of(&self, owner_id: i64) -> Vec<CloneRow> {
+        self.clones_where(mongodb::bson::doc! { "owner_id": owner_id }).await
+    }
+
+    async fn all_active_clones(&self) -> Vec<CloneRow> {
+        self.clones_where(mongodb::bson::doc! { "active": 1 }).await
+    }
+
+    async fn delete_clone(&self, id: i64) {
+        use futures_util::TryStreamExt;
+        use mongodb::bson::doc;
+        let mut codes = Vec::new();
+        if let Ok(mut cursor) = self.coll("links").find(doc! { "clone_id": id }).await {
+            while let Ok(Some(d)) = cursor.try_next().await {
+                if let Ok(code) = d.get_str("_id") {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+        let _ = self
+            .coll("link_items")
+            .delete_many(doc! { "code": { "$in": codes } })
+            .await;
+        let _ = self.coll("links").delete_many(doc! { "clone_id": id }).await;
+        let _ = self.coll("clone_users").delete_many(doc! { "clone_id": id }).await;
+        let _ = self.coll("clones").delete_one(doc! { "id": id }).await;
+    }
+
+    async fn touch_clone_user(&self, clone_id: i64, user_id: i64) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("clone_users")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{user_id}") },
+                doc! { "$set": { "clone_id": clone_id, "user_id": user_id } },
+            )
+            .upsert(true)
+            .await;
+    }
+
+    async fn clone_stats(&self, clone_id: i64) -> (i64, i64) {
+        use mongodb::bson::doc;
+        let users = self
+            .coll("clone_users")
+            .count_documents(doc! { "clone_id": clone_id })
+            .await
+            .unwrap_or(0) as i64;
+        let links = self
+            .coll("links")
+            .count_documents(doc! { "clone_id": clone_id })
+            .await
+            .unwrap_or(0) as i64;
+        (users, links)
+    }
+
+    async fn save_link(&self, code: &str, clone_id: i64, owner_id: i64, items: &[Value]) -> Result<()> {
+        use mongodb::bson::doc;
+        self.coll("links")
+            .insert_one(doc! { "_id": code, "clone_id": clone_id, "owner_id": owner_id })
+            .await?;
+        let docs: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| doc! { "code": code, "position": i as i64, "payload": item.to_string() })
+            .collect();
+        if !docs.is_empty() {
+            self.coll("link_items").insert_many(docs).await?;
+        }
+        Ok(())
+    }
+
+    async fn link_items(&self, code: &str, clone_id: i64) -> Option<Vec<Value>> {
+        use futures_util::TryStreamExt;
+        use mongodb::bson::doc;
+        self.coll("links")
+            .find_one(doc! { "_id": code, "clone_id": clone_id })
+            .await
+            .ok()
+            .flatten()?;
+        let mut out = Vec::new();
+        let mut cursor = self
+            .coll("link_items")
+            .find(doc! { "code": code })
+            .sort(doc! { "position": 1 })
+            .await
+            .ok()?;
+        while let Ok(Some(d)) = cursor.try_next().await {
+            if let Ok(payload) = d.get_str("payload") {
+                if let Ok(v) = serde_json::from_str(payload) {
+                    out.push(v);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    async fn set_awaiting(&self, user_id: i64) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("awaiting_token")
+            .update_one(
+                doc! { "_id": user_id },
+                doc! { "$set": { "expires_at": now_epoch() + 600 } },
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn clear_awaiting(&self, user_id: i64) {
+        let _ = self
+            .coll("awaiting_token")
+            .delete_one(mongodb::bson::doc! { "_id": user_id })
+            .await;
+    }
+    async fn is_awaiting(&self, user_id: i64) -> bool {
+        use mongodb::bson::doc;
+        self.coll("awaiting_token")
+            .find_one(doc! { "_id": user_id, "expires_at": { "$gt": now_epoch() } })
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+    async fn genlink_get(&self, clone_id: i64, user_id: i64) -> Option<GenlinkSession> {
+        use mongodb::bson::doc;
+        let d = self
+            .coll("genlink_sessions")
+            .find_one(doc! { "_id": format!("{clone_id}:{user_id}") })
+            .await
+            .ok()
+            .flatten()?;
+        Some(GenlinkSession {
+            items: serde_json::from_str(d.get_str("items").unwrap_or("[]")).unwrap_or_default(),
+            paused: d.get_i64("paused").unwrap_or(0) != 0,
+            counter_message_id: d.get_i64("counter_message_id").ok(),
+            expires_at: d.get_i64("expires_at").unwrap_or(0),
+        })
+    }
+    async fn genlink_put(&self, clone_id: i64, user_id: i64, s: &GenlinkSession) {
+        use mongodb::bson::doc;
+        let mut set = doc! {
+            "items": serde_json::to_string(&s.items).unwrap_or_else(|_| "[]".into()),
+            "paused": s.paused as i64,
+            "expires_at": s.expires_at,
+        };
+        if let Some(mid) = s.counter_message_id {
+            set.insert("counter_message_id", mid);
+        }
+        let _ = self
+            .coll("genlink_sessions")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{user_id}") },
+                doc! { "$set": set },
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn genlink_delete(&self, clone_id: i64, user_id: i64) {
+        let _ = self
+            .coll("genlink_sessions")
+            .delete_one(mongodb::bson::doc! { "_id": format!("{clone_id}:{user_id}") })
+            .await;
+    }
+}
+
+// Unified Db dispatch ---------------------------------------------------------
+
+enum Db {
+    Sqlite(SqliteDb),
+    Mongo(MongoDb),
+}
+
+macro_rules! delegate {
+    ($name:ident, $ret:ty, $($arg:ident : $ty:ty),*) => {
+        async fn $name(&self, $($arg: $ty),*) -> $ret {
+            match self {
+                Db::Sqlite(db) => db.$name($($arg),*).await,
+                Db::Mongo(db) => db.$name($($arg),*).await,
+            }
+        }
+    };
+}
+
+impl Db {
+    async fn open(config: &Config) -> Result<Self> {
+        match &config.mongodb_uri {
+            Some(uri) => {
+                println!("database: MongoDB ({})", config.mongodb_db);
+                Ok(Db::Mongo(MongoDb::open(uri, &config.mongodb_db).await?))
+            }
+            None => {
+                println!("database: SQLite ({})", config.database_path);
+                Ok(Db::Sqlite(SqliteDb::open(&config.database_path)?))
+            }
+        }
+    }
+    delegate!(upsert_user, (), user: &Value);
+    delegate!(user_count, i64,);
+    delegate!(insert_clone, Result<i64>, owner_id: i64, bot_id: i64, username: &str, name: &str, token_enc: &str);
+    delegate!(clone_by_bot_id, Option<CloneRow>, bot_id: i64);
+    delegate!(clones_of, Vec<CloneRow>, owner_id: i64);
+    delegate!(clone_by_id, Option<CloneRow>, id: i64);
+    delegate!(all_active_clones, Vec<CloneRow>,);
+    delegate!(delete_clone, (), id: i64);
+    delegate!(touch_clone_user, (), clone_id: i64, user_id: i64);
+    delegate!(clone_stats, (i64, i64), clone_id: i64);
+    delegate!(save_link, Result<()>, code: &str, clone_id: i64, owner_id: i64, items: &[Value]);
+    delegate!(link_items, Option<Vec<Value>>, code: &str, clone_id: i64);
+    delegate!(set_awaiting, (), user_id: i64);
+    delegate!(clear_awaiting, (), user_id: i64);
+    delegate!(is_awaiting, bool, user_id: i64);
+    delegate!(genlink_get, Option<GenlinkSession>, clone_id: i64, user_id: i64);
+    delegate!(genlink_put, (), clone_id: i64, user_id: i64, s: &GenlinkSession);
+    delegate!(genlink_delete, (), clone_id: i64, user_id: i64);
+}
+
+
+// ---------------------------------------------------------------------------
 // Token encryption (AES-256-GCM, key from env — tokens never stored plain)
 // ---------------------------------------------------------------------------
 
@@ -571,11 +1023,12 @@ enum BotKind {
     Clone { clone_id: i64, owner_id: i64 },
 }
 
+#[derive(Clone)]
 struct GenlinkSession {
     items: Vec<Value>,
     paused: bool,
-    started: Instant,
     counter_message_id: Option<i64>,
+    expires_at: i64,
 }
 
 struct App {
@@ -583,12 +1036,12 @@ struct App {
     db: Db,
     http: reqwest::Client,
     main_username: Mutex<String>,
-    /// Running clone polling tasks, by clone id.
-    clone_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
-    /// Users currently expected to send a BotFather token (main bot).
-    awaiting_token: Mutex<HashSet<i64>>,
-    /// Active /genlink sessions, by (clone id, user id).
-    genlink: Mutex<HashMap<(i64, i64), GenlinkSession>>,
+    /// Clone lifecycle commands go to the supervisor task.
+    supervisor_tx: mpsc::Sender<CloneCmd>,
+    /// Bounds concurrent update handling across all bots.
+    update_semaphore: Arc<Semaphore>,
+    /// Clone rows cached for webhook routing (DB stays source of truth).
+    clone_cache: RwLock<HashMap<i64, CloneRow>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -769,7 +1222,29 @@ impl App {
 // Clone lifecycle + polling
 // ---------------------------------------------------------------------------
 
-async fn spawn_clone(app: &Arc<App>, row: &CloneRow) -> Result<()> {
+// ---------------------------------------------------------------------------
+// Clone lifecycle: supervisor task owns polling tasks (polling mode) or
+// webhook registration (webhook mode — the thousands-of-clones path).
+// ---------------------------------------------------------------------------
+
+enum CloneCmd {
+    Start(CloneRow, tokio::sync::oneshot::Sender<Result<()>>),
+    Stop(i64, tokio::sync::oneshot::Sender<()>),
+}
+
+fn webhook_secret(app: &App, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(app.config.encryption_key);
+    h.update(id.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+async fn start_clone_inner(
+    app: &Arc<App>,
+    row: &CloneRow,
+    tasks: &mut HashMap<i64, tokio::task::JoinHandle<()>>,
+) -> Result<()> {
     let token = decrypt_token(&app.config.encryption_key, &row.token_enc)?;
     let mut bot = Bot::new(token, app.http.clone());
     bot.get_me().await.context("clone token check failed")?;
@@ -780,19 +1255,74 @@ async fn spawn_clone(app: &Arc<App>, row: &CloneRow) -> Result<()> {
         ("help", "Help"),
     ])
     .await;
+    app.clone_cache.write().await.insert(row.id, row.clone());
+    if let Some(base) = &app.config.webhook_base_url {
+        // Webhook mode: Telegram pushes updates to one shared HTTPS server.
+        // Thousands of clones = one server, no per-clone long polling.
+        bot.call(
+            "setWebhook",
+            json!({
+                "url": format!("{base}/webhook/{}", row.id),
+                "secret_token": webhook_secret(app, &row.id.to_string()),
+                "allowed_updates": ["message", "callback_query"],
+                "max_connections": 40,
+            }),
+        )
+        .await
+        .context("setWebhook failed")?;
+        return Ok(());
+    }
     let kind = BotKind::Clone { clone_id: row.id, owner_id: row.owner_id };
     let app2 = app.clone();
-    let handle = tokio::task::spawn_local(poll(app2, bot, kind));
-    let mut tasks = app.clone_tasks.lock().await;
+    let handle = tokio::spawn(poll(app2, bot, kind));
     if let Some(old) = tasks.insert(row.id, handle) {
         old.abort();
     }
     Ok(())
 }
 
+async fn supervisor(app: Arc<App>, mut rx: tokio::sync::mpsc::Receiver<CloneCmd>) {
+    let mut tasks: HashMap<i64, tokio::task::JoinHandle<()>> = HashMap::new();
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            CloneCmd::Start(row, reply) => {
+                let result = start_clone_inner(&app, &row, &mut tasks).await;
+                let _ = reply.send(result);
+            }
+            CloneCmd::Stop(clone_id, reply) => {
+                if let Some(handle) = tasks.remove(&clone_id) {
+                    handle.abort();
+                }
+                if app.config.webhook_base_url.is_some() {
+                    if let Some(row) = app.clone_cache.read().await.get(&clone_id).cloned() {
+                        if let Ok(token) =
+                            decrypt_token(&app.config.encryption_key, &row.token_enc)
+                        {
+                            let bot = Bot::new(token, app.http.clone());
+                            let _ = bot.call("deleteWebhook", json!({})).await;
+                        }
+                    }
+                }
+                app.clone_cache.write().await.remove(&clone_id);
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+async fn spawn_clone(app: &Arc<App>, row: &CloneRow) -> Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.supervisor_tx
+        .send(CloneCmd::Start(row.clone(), tx))
+        .await
+        .map_err(|_| anyhow!("supervisor is not running"))?;
+    rx.await.map_err(|_| anyhow!("supervisor dropped the request"))?
+}
+
 async fn stop_clone(app: &Arc<App>, clone_id: i64) {
-    if let Some(handle) = app.clone_tasks.lock().await.remove(&clone_id) {
-        handle.abort();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if app.supervisor_tx.send(CloneCmd::Stop(clone_id, tx)).await.is_ok() {
+        let _ = rx.await;
     }
 }
 
@@ -814,9 +1344,17 @@ async fn poll(app: Arc<App>, bot: Bot, kind: BotKind) {
                         if let Some(id) = update["update_id"].as_i64() {
                             offset = offset.max(id + 1);
                         }
-                        if let Err(e) = handle_update(&app, &bot, kind, update).await {
-                            eprintln!("[@{}] update error: {e:#}", bot.username);
-                        }
+                        // Concurrent updates, bounded by a global semaphore:
+                        // one slow user never blocks thousands of others.
+                        let app2 = app.clone();
+                        let bot2 = bot.clone();
+                        let update = update.clone();
+                        tokio::spawn(async move {
+                            let _permit = app2.update_semaphore.acquire().await;
+                            if let Err(e) = handle_update(&app2, &bot2, kind, &update).await {
+                                eprintln!("[@{}] update error: {e:#}", bot2.username);
+                            }
+                        });
                     }
                 }
             }
@@ -832,6 +1370,136 @@ async fn poll(app: Arc<App>, bot: Bot, kind: BotKind) {
         }
     }
 }
+
+// Webhook server (raw HTTP/1.1 behind a TLS reverse proxy) -------------------
+
+async fn webhook_server(app: Arc<App>, main_bot: Bot) -> Result<()> {
+    let addr = format!("0.0.0.0:{}", app.config.webhook_port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("cannot bind webhook server on {addr}"))?;
+    println!("webhook server listening on {addr}");
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let app2 = app.clone();
+        let main2 = main_bot.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_webhook_conn(app2, main2, socket).await {
+                eprintln!("webhook connection error: {e:#}");
+            }
+        });
+    }
+}
+
+async fn handle_webhook_conn(
+    app: Arc<App>,
+    main_bot: Bot,
+    mut socket: tokio::net::TcpStream,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 65536 {
+            return Ok(());
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = headers.lines();
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut content_length = 0usize;
+    let mut secret = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_lowercase().as_str() {
+                "content-length" => content_length = v.trim().parse().unwrap_or(0),
+                "x-telegram-bot-api-secret-token" => secret = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    while buf.len() - header_end < content_length {
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = buf[header_end..header_end + content_length.min(buf.len() - header_end)].to_vec();
+
+    let respond = |status: &str| {
+        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    };
+
+    if method == "GET" && path == "/health" {
+        socket.write_all(respond("200 OK").as_bytes()).await?;
+        return Ok(());
+    }
+    let Some(id_part) = path.strip_prefix("/webhook/") else {
+        socket.write_all(respond("404 Not Found").as_bytes()).await?;
+        return Ok(());
+    };
+    if secret != webhook_secret(&app, id_part) {
+        socket.write_all(respond("403 Forbidden").as_bytes()).await?;
+        return Ok(());
+    }
+    let update: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+
+    // Resolve which bot this update belongs to.
+    let resolved: Option<(Bot, BotKind)> = if id_part == "main" {
+        Some((main_bot, BotKind::Main))
+    } else if let Ok(clone_id) = id_part.parse::<i64>() {
+        let row = {
+            let cache = app.clone_cache.read().await;
+            cache.get(&clone_id).cloned()
+        };
+        let row = match row {
+            Some(r) => Some(r),
+            None => app.db.clone_by_id(clone_id).await,
+        };
+        match row {
+            Some(row) => {
+                app.clone_cache.write().await.insert(row.id, row.clone());
+                match decrypt_token(&app.config.encryption_key, &row.token_enc) {
+                    Ok(token) => {
+                        let mut bot = Bot::new(token, app.http.clone());
+                        bot.username = row.username.clone();
+                        bot.name = row.name.clone();
+                        Some((
+                            bot,
+                            BotKind::Clone { clone_id: row.id, owner_id: row.owner_id },
+                        ))
+                    }
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    socket.write_all(respond("200 OK").as_bytes()).await?;
+    if let Some((bot, kind)) = resolved {
+        let _permit = app.update_semaphore.acquire().await;
+        if let Err(e) = handle_update(&app, &bot, kind, &update).await {
+            eprintln!("[@{}] webhook update error: {e:#}", bot.username);
+        }
+    }
+    Ok(())
+}
+
 
 async fn handle_update(app: &Arc<App>, bot: &Bot, kind: BotKind, update: &Value) -> Result<()> {
     if let Some(cbq) = update.get("callback_query") {
@@ -865,43 +1533,40 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
     // Token submission (main bot create-clone flow).
     if kind == BotKind::Main
         && command.is_none()
-        && app.awaiting_token.lock().await.contains(&user_id)
+        && app.db.is_awaiting(user_id).await
     {
         return create_clone_from_token(app, bot, msg, &text).await;
     }
 
     // Active /genlink session collects stored messages (clone owner only).
+    // Sessions live in the database: restart-safe and multi-instance safe.
     if let BotKind::Clone { clone_id, owner_id } = kind {
         if command.is_none() && user_id == owner_id {
-            let key = (clone_id, user_id);
-            let mut sessions = app.genlink.lock().await;
-            if let Some(session) = sessions.get_mut(&key) {
-                if session.started.elapsed() > GENLINK_TTL {
-                    sessions.remove(&key);
-                    drop(sessions);
+            if let Some(mut session) = app.db.genlink_get(clone_id, user_id).await {
+                if now_epoch() > session.expires_at {
+                    app.db.genlink_delete(clone_id, user_id).await;
                     bot.send(chat_id, "⌛ Your /genlink session expired.\nSend /genlink to start again.", None)
                         .await?;
                     return Ok(());
                 }
                 if session.paused {
-                    drop(sessions);
                     bot.send(chat_id, "⏸ Session is paused.\nTap Resume to keep storing.", None)
                         .await?;
                     return Ok(());
                 }
                 if let Some(payload) = extract_payload(msg) {
                     session.items.push(payload);
+                    session.expires_at = now_epoch() + GENLINK_TTL_SECS;
                     let count = session.items.len();
                     let counter_id = session.counter_message_id;
-                    drop(sessions);
+                    app.db.genlink_put(clone_id, user_id, &session).await;
                     let (text, keyboard) = genlink_counter_screen(count, false);
                     match counter_id {
                         Some(mid) => bot.edit(chat_id, mid, &text, Some(keyboard)).await?,
                         None => {
                             let sent = bot.send(chat_id, &text, Some(keyboard)).await?;
-                            if let Some(s) = app.genlink.lock().await.get_mut(&key) {
-                                s.counter_message_id = sent["message_id"].as_i64();
-                            }
+                            session.counter_message_id = sent["message_id"].as_i64();
+                            app.db.genlink_put(clone_id, user_id, &session).await;
                         }
                     }
                     return Ok(());
@@ -919,7 +1584,7 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 }
             }
             if kind == BotKind::Main && arg == "create" {
-                app.awaiting_token.lock().await.insert(user_id);
+                app.db.set_awaiting(user_id).await;
                 let (text, keyboard) = app.create_clone_screen();
                 bot.send(chat_id, &text, Some(keyboard)).await?;
                 return Ok(());
@@ -949,15 +1614,13 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                     bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
                     return Ok(());
                 }
-                app.genlink.lock().await.insert(
-                    (clone_id, user_id),
-                    GenlinkSession {
-                        items: Vec::new(),
-                        paused: false,
-                        started: Instant::now(),
-                        counter_message_id: None,
-                    },
-                );
+                let mut session = GenlinkSession {
+                    items: Vec::new(),
+                    paused: false,
+                    counter_message_id: None,
+                    expires_at: now_epoch() + GENLINK_TTL_SECS,
+                };
+                app.db.genlink_put(clone_id, user_id, &session).await;
                 let (text, keyboard) = genlink_counter_screen(0, false);
                 let sent = bot
                     .send(
@@ -966,9 +1629,8 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                         Some(keyboard),
                     )
                     .await?;
-                if let Some(s) = app.genlink.lock().await.get_mut(&(clone_id, user_id)) {
-                    s.counter_message_id = sent["message_id"].as_i64();
-                }
+                session.counter_message_id = sent["message_id"].as_i64();
+                app.db.genlink_put(clone_id, user_id, &session).await;
             }
         },
         Some("batch" | "shortener" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
@@ -1092,7 +1754,7 @@ async fn create_clone_from_token(
         .db
         .insert_clone(user_id, bot_id, &clone_bot.username, &clone_bot.name, &token_enc)
         .await?;
-    app.awaiting_token.lock().await.remove(&user_id);
+    app.db.clear_awaiting(user_id).await;
 
     let row = app.db.clone_by_id(clone_id).await.expect("clone just inserted");
     if let Err(e) = spawn_clone(app, &row).await {
@@ -1180,11 +1842,11 @@ async fn handle_callback(
                 "settings" => app.settings_screen(),
                 "clone:list" => app.manage_clones_screen(user_id).await,
                 "clone:new" => {
-                    app.awaiting_token.lock().await.insert(user_id);
+                    app.db.set_awaiting(user_id).await;
                     app.create_clone_screen()
                 }
                 "flow:cancel" => {
-                    app.awaiting_token.lock().await.remove(&user_id);
+                    app.db.clear_awaiting(user_id).await;
                     app.home_screen(user, kind, &main_username)
                 }
                 _ => app.home_screen(user, kind, &main_username),
@@ -1307,23 +1969,15 @@ async fn handle_genlink_callback(
         bot.answer(callback_id, Some("Only the bot owner can do this."), true).await;
         return Ok(());
     }
-    let key = (clone_id, user_id);
-
     match data {
         "genlink:pause" | "genlink:resume" => {
             let paused = data == "genlink:pause";
-            let count = {
-                let mut sessions = app.genlink.lock().await;
-                match sessions.get_mut(&key) {
-                    Some(s) => {
-                        s.paused = paused;
-                        Some(s.items.len())
-                    }
-                    None => None,
-                }
-            };
-            match count {
-                Some(count) => {
+            match app.db.genlink_get(clone_id, user_id).await {
+                Some(mut session) => {
+                    session.paused = paused;
+                    session.expires_at = now_epoch() + GENLINK_TTL_SECS;
+                    let count = session.items.len();
+                    app.db.genlink_put(clone_id, user_id, &session).await;
                     bot.answer(callback_id, Some(if paused { "Paused ⏸" } else { "Resumed ▶️" }), false)
                         .await;
                     let (text, keyboard) = genlink_counter_screen(count, paused);
@@ -1335,14 +1989,15 @@ async fn handle_genlink_callback(
             }
         }
         "genlink:cancel" => {
-            app.genlink.lock().await.remove(&key);
+            app.db.genlink_delete(clone_id, user_id).await;
             bot.answer(callback_id, Some("Cancelled."), false).await;
             bot.edit(chat_id, message_id, "❌ Storing cancelled.", None).await?;
         }
         "genlink:generate" => {
-            let session = app.genlink.lock().await.remove(&key);
+            let session = app.db.genlink_get(clone_id, user_id).await;
             match session {
                 Some(s) if !s.items.is_empty() => {
+                    app.db.genlink_delete(clone_id, user_id).await;
                     // Random code (never a raw file_id), retry on collision.
                     let mut code = random_code(12);
                     for _ in 0..5 {
@@ -1368,16 +2023,6 @@ async fn handle_genlink_callback(
                 }
                 Some(_) => {
                     bot.answer(callback_id, Some("Send at least one message first."), true).await;
-                    // Put the empty session back so the owner can keep going.
-                    app.genlink.lock().await.insert(
-                        key,
-                        GenlinkSession {
-                            items: Vec::new(),
-                            paused: false,
-                            started: Instant::now(),
-                            counter_message_id: Some(message_id),
-                        },
-                    );
                 }
                 None => {
                     bot.answer(callback_id, Some("Session expired. Send /genlink again."), true).await
@@ -1393,23 +2038,26 @@ async fn handle_genlink_callback(
 // Entry point
 // ---------------------------------------------------------------------------
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
     let config = Config::from_env()?;
-    let db = Db::open(&config.database_path)?;
+    let db = Db::open(&config).await?;
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(64)
         .build()?;
 
+    let (supervisor_tx, supervisor_rx) = mpsc::channel::<CloneCmd>(1024);
     let app = Arc::new(App {
         config,
         db,
         http: http.clone(),
         main_username: Mutex::new(String::new()),
-        clone_tasks: Mutex::new(HashMap::new()),
-        awaiting_token: Mutex::new(HashSet::new()),
-        genlink: Mutex::new(HashMap::new()),
+        supervisor_tx,
+        update_semaphore: Arc::new(Semaphore::new(512)),
+        clone_cache: RwLock::new(HashMap::new()),
     });
+    tokio::spawn(supervisor(app.clone(), supervisor_rx));
 
     let mut main_bot = Bot::new(app.config.main_token.clone(), http);
     let me = main_bot
@@ -1430,21 +2078,33 @@ async fn main() -> Result<()> {
         ])
         .await;
 
-    // Clone polling tasks are local tasks (one thread, all I/O-bound).
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async move {
-            // Bring every saved clone back online.
-            let clones = app.db.all_active_clones().await;
-            println!("starting {} saved clone(s)", clones.len());
-            for row in &clones {
-                if let Err(e) = spawn_clone(&app, row).await {
-                    eprintln!("clone @{} could not start: {e:#}", row.username);
-                }
-            }
-            poll(app, main_bot, BotKind::Main).await;
-        })
-        .await;
-    Ok(())
-}
+    // Bring every saved clone back online.
+    let clones = app.db.all_active_clones().await;
+    println!("starting {} saved clone(s)", clones.len());
+    for row in &clones {
+        if let Err(e) = spawn_clone(&app, row).await {
+            eprintln!("clone @{} could not start: {e:#}", row.username);
+        }
+    }
 
+    if let Some(base) = &app.config.webhook_base_url {
+        println!("mode: webhook ({base})");
+        main_bot
+            .call(
+                "setWebhook",
+                json!({
+                    "url": format!("{base}/webhook/main"),
+                    "secret_token": webhook_secret(&app, "main"),
+                    "allowed_updates": ["message", "callback_query"],
+                    "max_connections": 100,
+                }),
+            )
+            .await
+            .context("main bot setWebhook failed")?;
+        webhook_server(app, main_bot).await
+    } else {
+        println!("mode: polling (set WEBHOOK_BASE_URL for thousands of clones)");
+        poll(app, main_bot, BotKind::Main).await;
+        Ok(())
+    }
+}
