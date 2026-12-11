@@ -1,0 +1,176 @@
+# Bot Screens — v0.1
+
+Designed with the telegram-bot-ui skill: message text + inline buttons only.
+
+MVP = core only. Panels marked (later) are in the layout plan but ship
+in later versions.
+
+Font: small-caps Unicode (ꜰɪʟᴇ sᴛᴏʀᴇ ʙᴏᴛ style) for bot name, headings and button labels. Body text stays
+normal for readability. Sohan's order 2026-12-11: "Font bhi same rakhna".
+
+## Main bot (Clone Manager — no file store here)
+
+### 1. /start
+```
+Hello {mention} ✨
+
+I am a permanent File Store bot. Create your own clone bot and
+store files with shareable links — no coding needed.
+
+To know more, click the Help button.
+```
+Buttons:
+- [HELP] [ABOUT]
+- [CREATE MY OWN CLONE]        (full width, primary)
+- [📟 UPDATE CHANNEL]          (full width, url)
+
+### 2. HELP
+```
+Help
+
+Commands:
+ /start — start the bot
+ /genlink — store single or multiple messages (moderators only)
+ /batch — store multiple messages from a channel (moderators only)
+ /settings — your settings
+
+Moderator commands:
+ /special_link — store multiple messages in an editable link (later)
+ /universal_link — link that works on all your clones (later)
+ /broadcast — broadcast a message (later)
+ /ban, /unban — ban or unban a user (later)
+```
+Buttons: [SETTINGS] [STATS] / [BACK]
+(STATS = popup with total users, owner only)
+
+### 3. ABOUT
+```
+About
+
+Bot: BotNex File Store
+Owner: BotNex
+Updates: @botnex_official
+Version: 0.1.0
+```
+Buttons: [BACK]
+
+### 4. CREATE MY OWN CLONE
+```
+Create your clone
+
+1. Open @BotFather and create a new bot
+2. Copy the token BotFather gives you
+3. Send the token here
+
+That is all — your clone goes live instantly.
+🔒 Your token is stored encrypted.
+```
+Buttons: [Open @BotFather] (url) / [CANCEL]
+Nothing else is asked at creation — no storage channel, no database.
+
+### 5. Clone created
+```
+✅ Your clone is live
+
+@YourFileStoreBot is ready.
+Open it and use /genlink to store your first files.
+```
+Buttons: [🚀 Open @YourFileStoreBot] (url) / [MY CLONE BOT]
+
+### 6. Token errors
+Invalid: "⚠️ That token did not work. Copy the full token from
+@BotFather and send it again." Buttons: [CANCEL]
+Duplicate: "⚠️ @YourFileStoreBot is already a clone here. Send a
+token for a different bot." Buttons: [MY CLONE BOT] [CANCEL]
+
+### 7. SETTINGS (/settings or HELP → SETTINGS)
+Full-width rows, Layout:
+- [MY CLONE BOT 🤖]
+- [LINK SHORTENER 📎]      (later)
+- [CUSTOM CAPTION 🖌]      (later)
+- [CUSTOM BUTTON ❇️]       (later)
+- [PROTECT CONTENT ☂️]     (later)
+- [BACK]
+(No Google Backup in v0.1.)
+
+### 8. MY CLONE BOT → Manage Clones
+```
+Manage Clones
+
+Tap a clone to customize it, or add a new one.
+```
+Buttons:
+- [@YourFileStoreBot]   (one row per clone)
+- [✚ Add Clone]
+- [BACK]
+
+### 9. Customize Clone (tap a clone)
+Grid layout; v0.1 ships the marked ones, rest come later:
+- [START MSG] [FORCE SUB]            (later)
+- [MODERATORS] [AUTO DELETE]         (later)
+- [NO FORWARD] [ACCESS TOKEN]        (later)
+- [MODE] [DEACTIVATE]                (later)
+- [RESTART] [STATS]                  (v0.1)
+- [DELETE]                           (v0.1, confirm Yes Sure | No)
+- [BACK]
+
+## Clone bot (file store lives here)
+
+### 10. /start (everyone)
+Same greeting style as the manager:
+```
+Hello {mention} ✨
+
+I am a permanent File Store bot.
+To know more, click the Help button.
+```
+Buttons:
+- [HELP] [ABOUT]
+- [CREATE MY OWN CLONE]   (url → main bot)
+- [📟 UPDATE CHANNEL]     (url)
+
+Clone ABOUT shows: bot name / Clone Of: main bot / owner /
+updates / support / version.
+
+### 11. /genlink (owner/moderators only)
+```
+Send me the messages you want to store.
+```
+Each message sent/forwarded updates the counter:
+```
+Stored Messages: 2
+```
+Buttons: [GENERATE LINK] / [CANCEL] [PAUSE]
+Session expires after 5 minutes.
+
+### 12. Link generated
+```
+Here is your link:
+https://t.me/YourFileStoreBot?start=<code>
+```
+Buttons: [➦ SHARE URL]
+(Code is our own random code, not a raw file_id — retrieval must
+always work.)
+
+### 13. Visitor opens link
+Bot sends the stored file(s) directly. No extra buttons in v0.1.
+
+### 14. Invalid link
+```
+⚠️ This link is not valid. Ask the person who shared it for a fresh link.
+```
+
+### 15. Bare file sent to clone
+Ignored silently, Storing happens only
+through /genlink (and /batch later).
+
+## Callback data (stable, <=64 bytes)
+menu:home, help, about, settings, stats, clone:new, clone:list,
+clone:view:<id>, clone:restart:<id>, clone:stats:<id>,
+clone:del:<id>, clone:del_yes:<id>, flow:cancel, later,
+genlink:generate, genlink:cancel, genlink:pause, genlink:resume
+Deep-link payload: file code only.
+
+## Commands (BotFather list)
+Main bot: start, settings, help
+Clone bot: start, genlink, settings, help
