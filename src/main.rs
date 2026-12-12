@@ -298,7 +298,12 @@ impl Bot {
     }
 
     /// Re-send one stored message payload (see `extract_payload`).
-    async fn send_stored(&self, chat_id: i64, payload: &Value) -> Result<()> {
+    async fn send_stored(
+        &self,
+        chat_id: i64,
+        payload: &Value,
+        protect: bool,
+    ) -> Result<Option<i64>> {
         let kind = payload["kind"].as_str().unwrap_or("text");
         let caption = payload["caption"].as_str();
         let file_id = payload["file_id"].as_str().unwrap_or_default();
@@ -313,19 +318,23 @@ impl Bot {
             "video_note" => ("sendVideoNote", "video_note"),
             _ => {
                 let text = payload["text"].as_str().unwrap_or_default();
-                return self
-                    .call("sendMessage", json!({ "chat_id": chat_id, "text": text }))
-                    .await
-                    .map(|_| ());
+                let sent = self
+                    .call(
+                        "sendMessage",
+                        json!({ "chat_id": chat_id, "text": text, "protect_content": protect }),
+                    )
+                    .await?;
+                return Ok(sent["message_id"].as_i64());
             }
         };
-        let mut body = json!({ "chat_id": chat_id, field: file_id });
+        let mut body = json!({ "chat_id": chat_id, field: file_id, "protect_content": protect });
         if let Some(c) = caption {
             if kind != "sticker" && kind != "video_note" {
                 body["caption"] = json!(c);
             }
         }
-        self.call(method, body).await.map(|_| ())
+        let sent = self.call(method, body).await?;
+        Ok(sent["message_id"].as_i64())
     }
 }
 
@@ -362,6 +371,27 @@ fn extract_payload(msg: &Value) -> Option<Value> {
 // ---------------------------------------------------------------------------
 
 struct SqliteDb(Mutex<Connection>);
+
+#[derive(Clone)]
+struct CloneSettings {
+    mode: String, // "private" | "public"
+    active: bool,
+    auto_delete_enabled: bool,
+    auto_delete_minutes: i64,
+    no_forward: bool,
+}
+
+impl Default for CloneSettings {
+    fn default() -> Self {
+        Self {
+            mode: "private".into(),
+            active: true,
+            auto_delete_enabled: false,
+            auto_delete_minutes: 30,
+            no_forward: false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CloneRow {
@@ -420,7 +450,20 @@ impl SqliteDb {
                  clone_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
                  channel_id INTEGER, first_id INTEGER,
                  expires_at INTEGER NOT NULL,
-                 PRIMARY KEY (clone_id, user_id));",
+                 PRIMARY KEY (clone_id, user_id));
+             CREATE TABLE IF NOT EXISTS clone_settings (
+                 clone_id INTEGER PRIMARY KEY,
+                 mode TEXT NOT NULL DEFAULT 'private',
+                 active INTEGER NOT NULL DEFAULT 1,
+                 auto_delete_enabled INTEGER NOT NULL DEFAULT 0,
+                 auto_delete_minutes INTEGER NOT NULL DEFAULT 30,
+                 no_forward INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS pending_deletes (
+                 clone_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+                 message_id INTEGER NOT NULL, delete_at INTEGER NOT NULL,
+                 PRIMARY KEY (clone_id, chat_id, message_id));
+             CREATE INDEX IF NOT EXISTS idx_pending_deletes_at
+                 ON pending_deletes(delete_at);",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -535,6 +578,8 @@ impl SqliteDb {
         let _ = conn.execute("DELETE FROM links WHERE clone_id = ?1", params![id]);
         let _ = conn.execute("DELETE FROM clone_users WHERE clone_id = ?1", params![id]);
         let _ = conn.execute("DELETE FROM batch_sessions WHERE clone_id = ?1", params![id]);
+        let _ = conn.execute("DELETE FROM clone_settings WHERE clone_id = ?1", params![id]);
+        let _ = conn.execute("DELETE FROM pending_deletes WHERE clone_id = ?1", params![id]);
         let _ = conn.execute("DELETE FROM clones WHERE id = ?1", params![id]);
     }
 
@@ -546,7 +591,7 @@ impl SqliteDb {
         );
     }
 
-    async fn clone_stats(&self, clone_id: i64) -> (i64, i64) {
+    async fn clone_stats(&self, clone_id: i64) -> (i64, i64, i64) {
         let conn = self.0.lock().await;
         let users = conn
             .query_row(
@@ -562,7 +607,15 @@ impl SqliteDb {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        (users, links)
+        let items = conn
+            .query_row(
+                "SELECT COUNT(*) FROM link_items WHERE code IN
+                     (SELECT code FROM links WHERE clone_id = ?1)",
+                params![clone_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (users, links, items)
     }
 
     async fn save_link(&self, code: &str, clone_id: i64, owner_id: i64, items: &[Value]) -> Result<()> {
@@ -842,6 +895,79 @@ impl SqliteDb {
             params![user_id],
         );
     }
+    async fn get_clone_settings(&self, clone_id: i64) -> CloneSettings {
+        let conn = self.0.lock().await;
+        conn.query_row(
+            "SELECT mode, active, auto_delete_enabled, auto_delete_minutes, no_forward
+             FROM clone_settings WHERE clone_id=?1",
+            params![clone_id],
+            |r| {
+                Ok(CloneSettings {
+                    mode: r.get::<_, Option<String>>(0)?.unwrap_or_else(|| "private".into()),
+                    active: r.get::<_, i64>(1)? != 0,
+                    auto_delete_enabled: r.get::<_, i64>(2)? != 0,
+                    auto_delete_minutes: r.get::<_, i64>(3)?,
+                    no_forward: r.get::<_, i64>(4)? != 0,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+    async fn put_clone_settings(&self, clone_id: i64, s: &CloneSettings) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO clone_settings
+                 (clone_id, mode, active, auto_delete_enabled, auto_delete_minutes, no_forward)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(clone_id) DO UPDATE SET
+                 mode=?2, active=?3, auto_delete_enabled=?4,
+                 auto_delete_minutes=?5, no_forward=?6",
+            params![
+                clone_id,
+                s.mode,
+                s.active as i64,
+                s.auto_delete_enabled as i64,
+                s.auto_delete_minutes,
+                s.no_forward as i64
+            ],
+        );
+    }
+    async fn add_pending_delete(&self, clone_id: i64, chat_id: i64, message_id: i64, delete_at: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO pending_deletes
+                 (clone_id, chat_id, message_id, delete_at) VALUES (?1,?2,?3,?4)",
+            params![clone_id, chat_id, message_id, delete_at],
+        );
+    }
+    async fn due_pending_deletes(&self, now: i64) -> Vec<(i64, i64, i64)> {
+        let conn = self.0.lock().await;
+        let mut stmt = match conn.prepare(
+            "SELECT clone_id, chat_id, message_id FROM pending_deletes
+             WHERE delete_at<=?1 ORDER BY delete_at LIMIT 200",
+        ) {
+            Ok(st) => st,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![now], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+    async fn remove_pending_delete(&self, clone_id: i64, chat_id: i64, message_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM pending_deletes
+             WHERE clone_id=?1 AND chat_id=?2 AND message_id=?3",
+            params![clone_id, chat_id, message_id],
+        );
+    }
 }
 
 // MongoDB backend -------------------------------------------------------------
@@ -995,6 +1121,8 @@ impl MongoDb {
         let _ = self.coll("links").delete_many(doc! { "clone_id": id }).await;
         let _ = self.coll("clone_users").delete_many(doc! { "clone_id": id }).await;
         let _ = self.coll("batch_sessions").delete_many(doc! { "clone_id": id }).await;
+        let _ = self.coll("clone_settings").delete_one(doc! { "_id": id }).await;
+        let _ = self.coll("pending_deletes").delete_many(doc! { "clone_id": id }).await;
         let _ = self.coll("clones").delete_one(doc! { "id": id }).await;
     }
 
@@ -1010,7 +1138,8 @@ impl MongoDb {
             .await;
     }
 
-    async fn clone_stats(&self, clone_id: i64) -> (i64, i64) {
+    async fn clone_stats(&self, clone_id: i64) -> (i64, i64, i64) {
+        use futures_util::TryStreamExt;
         use mongodb::bson::doc;
         let users = self
             .coll("clone_users")
@@ -1022,7 +1151,23 @@ impl MongoDb {
             .count_documents(doc! { "clone_id": clone_id })
             .await
             .unwrap_or(0) as i64;
-        (users, links)
+        let mut codes = Vec::new();
+        if let Ok(mut cursor) = self.coll("links").find(doc! { "clone_id": clone_id }).await {
+            while let Ok(Some(d)) = cursor.try_next().await {
+                if let Ok(code) = d.get_str("_id") {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+        let items = if codes.is_empty() {
+            0
+        } else {
+            self.coll("link_items")
+                .count_documents(doc! { "code": { "$in": codes } })
+                .await
+                .unwrap_or(0) as i64
+        };
+        (users, links, items)
     }
 
     async fn save_link(&self, code: &str, clone_id: i64, owner_id: i64, items: &[Value]) -> Result<()> {
@@ -1288,6 +1433,90 @@ impl MongoDb {
             .delete_one(mongodb::bson::doc! { "_id": user_id })
             .await;
     }
+    async fn get_clone_settings(&self, clone_id: i64) -> CloneSettings {
+        use mongodb::bson::doc;
+        let d = self
+            .coll("clone_settings")
+            .find_one(doc! { "_id": clone_id })
+            .await
+            .ok()
+            .flatten();
+        match d {
+            Some(d) => CloneSettings {
+                mode: d.get_str("mode").unwrap_or("private").to_string(),
+                active: d.get_i64("active").unwrap_or(1) != 0,
+                auto_delete_enabled: d.get_i64("auto_delete_enabled").unwrap_or(0) != 0,
+                auto_delete_minutes: d.get_i64("auto_delete_minutes").unwrap_or(30),
+                no_forward: d.get_i64("no_forward").unwrap_or(0) != 0,
+            },
+            None => CloneSettings::default(),
+        }
+    }
+    async fn put_clone_settings(&self, clone_id: i64, s: &CloneSettings) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("clone_settings")
+            .update_one(
+                doc! { "_id": clone_id },
+                doc! { "$set": {
+                    "clone_id": clone_id,
+                    "mode": &s.mode,
+                    "active": s.active as i64,
+                    "auto_delete_enabled": s.auto_delete_enabled as i64,
+                    "auto_delete_minutes": s.auto_delete_minutes,
+                    "no_forward": s.no_forward as i64,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn add_pending_delete(&self, clone_id: i64, chat_id: i64, message_id: i64, delete_at: i64) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("pending_deletes")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{chat_id}:{message_id}") },
+                doc! { "$set": {
+                    "clone_id": clone_id,
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "delete_at": delete_at,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn due_pending_deletes(&self, now: i64) -> Vec<(i64, i64, i64)> {
+        use futures_util::TryStreamExt;
+        use mongodb::bson::doc;
+        let mut out = Vec::new();
+        if let Ok(mut cursor) = self
+            .coll("pending_deletes")
+            .find(doc! { "delete_at": { "$lte": now } })
+            .sort(doc! { "delete_at": 1 })
+            .limit(200)
+            .await
+        {
+            while let Ok(Some(d)) = cursor.try_next().await {
+                if let (Ok(c), Ok(ch), Ok(m)) = (
+                    d.get_i64("clone_id"),
+                    d.get_i64("chat_id"),
+                    d.get_i64("message_id"),
+                ) {
+                    out.push((c, ch, m));
+                }
+            }
+        }
+        out
+    }
+    async fn remove_pending_delete(&self, clone_id: i64, chat_id: i64, message_id: i64) {
+        let _ = self
+            .coll("pending_deletes")
+            .delete_one(mongodb::bson::doc! {
+                "_id": format!("{clone_id}:{chat_id}:{message_id}")
+            })
+            .await;
+    }
 }
 
 // Unified Db dispatch ---------------------------------------------------------
@@ -1331,7 +1560,7 @@ impl Db {
     delegate!(all_active_clones, Vec<CloneRow>,);
     delegate!(delete_clone, (), id: i64);
     delegate!(touch_clone_user, (), clone_id: i64, user_id: i64);
-    delegate!(clone_stats, (i64, i64), clone_id: i64);
+    delegate!(clone_stats, (i64, i64, i64), clone_id: i64);
     delegate!(save_link, Result<()>, code: &str, clone_id: i64, owner_id: i64, items: &[Value]);
     delegate!(link_items, Option<Vec<Value>>, code: &str, clone_id: i64);
     delegate!(set_awaiting, (), user_id: i64);
@@ -1352,6 +1581,11 @@ impl Db {
     delegate!(set_awaiting_action, (), user_id: i64, action: &str, clone_id: i64);
     delegate!(get_awaiting_action, Option<(String, i64)>, user_id: i64);
     delegate!(clear_awaiting_action, (), user_id: i64);
+    delegate!(get_clone_settings, CloneSettings, clone_id: i64);
+    delegate!(put_clone_settings, (), clone_id: i64, s: &CloneSettings);
+    delegate!(add_pending_delete, (), clone_id: i64, chat_id: i64, message_id: i64, delete_at: i64);
+    delegate!(due_pending_deletes, Vec<(i64, i64, i64)>, now: i64);
+    delegate!(remove_pending_delete, (), clone_id: i64, chat_id: i64, message_id: i64);
 }
 
 
@@ -1502,8 +1736,9 @@ impl App {
             "➔ /unban - <i>unban a user.</i></blockquote>"
         );
         let mut rows = vec![vec![cb("Settings", "settings")]];
-        if kind == BotKind::Main {
-            rows[0].push(cb("Stats", "stats"));
+        match kind {
+            BotKind::Main => rows[0].push(cb("Stats", "stats")),
+            BotKind::Clone { .. } => rows[0].push(cb("Stats", "cstats")),
         }
         rows.push(vec![cb("Back", "menu:home")]);
         (text.to_string(), kb(rows))
@@ -1549,6 +1784,85 @@ impl App {
         (text, keyboard)
     }
 
+    fn clone_settings_screen(&self, settings: &CloneSettings) -> (String, Value) {
+        let text = format!("<b>{}</b>", sc("Settings"));
+        let keyboard = kb(vec![
+            vec![cb("Clone Mode", "cset:mode")],
+            vec![cb("Auto Delete", "cset:autodel")],
+            vec![cb("No Forward", "cset:noforward")],
+            vec![cb(
+                if settings.active { "Deactivate" } else { "Activate" },
+                "cset:active",
+            )],
+            vec![cb("❮ Back", "menu:home")],
+        ]);
+        (text, keyboard)
+    }
+
+    fn clone_mode_screen(&self, settings: &CloneSettings) -> (String, Value) {
+        let public = settings.mode == "public";
+        let text = format!(
+            "<b><u>Clone Mode</u></b>\n\n<i>Public Mode: Any telegram user's can generate shareable links using this clone.</i>\n\n<i>Private Mode: Only owner and moderators can generate shareable links using this clone.</i>\n\n<i>- Current Mode: {}</i>",
+            if public { "Public" } else { "Private" }
+        );
+        let keyboard = kb(vec![
+            vec![cb(
+                if public { "Make Private" } else { "Make Public" },
+                "cset:mode:toggle",
+            )],
+            vec![cb("❮ Back", "cset:home")],
+        ]);
+        (text, keyboard)
+    }
+
+    fn clone_active_screen(&self, settings: &CloneSettings) -> (String, Value) {
+        let text = format!(
+            "<b><u>{}</u></b>\n\n<i>Deactivate your clone bot without deleting your clone bot and saved data. If you deactivate, your clone bot will no longer work until activating.</i>\n\n<i><b>Note:</b> if your clone is not used by anyone for longer than <b>20 days</b> then your bot will automatically deactivate.</i>\n\n<i>- Current Status: {}</i>",
+            if settings.active { "Deactivate" } else { "Activate" },
+            if settings.active { "Active" } else { "Deactivated" }
+        );
+        let keyboard = kb(vec![
+            vec![cb(
+                if settings.active { "Deactivate" } else { "Activate" },
+                "cset:active:toggle",
+            )],
+            vec![cb("❮ Back", "cset:home")],
+        ]);
+        (text, keyboard)
+    }
+
+    fn clone_autodel_screen(&self, settings: &CloneSettings) -> (String, Value) {
+        let text = format!(
+            "<b><u>Auto Delete</u></b>\n\n<i>Automatically delete all messages sent to clone users after {} minutes.</i>\n\n<i>- Status: {}</i>",
+            settings.auto_delete_minutes,
+            if settings.auto_delete_enabled { "Enabled ✅" } else { "Disabled ❌" }
+        );
+        let keyboard = kb(vec![
+            vec![cb(
+                if settings.auto_delete_enabled { "Disable ❌" } else { "Enable ✅" },
+                "cset:autodel:toggle",
+            )],
+            vec![cb("Set time", "cset:autodel:time")],
+            vec![cb("❮ Back", "cset:home")],
+        ]);
+        (text, keyboard)
+    }
+
+    fn clone_noforward_screen(&self, settings: &CloneSettings) -> (String, Value) {
+        let text = format!(
+            "<b><u>No Forward</u></b>\n\n<i>Restrict Clone users from forwarding messages from shareable link.</i>\n\n<i>- Status: {}</i>",
+            if settings.no_forward { "Enabled ✅" } else { "Disabled ❌" }
+        );
+        let keyboard = kb(vec![
+            vec![cb(
+                if settings.no_forward { "Disable ❌" } else { "Enable ✅" },
+                "cset:noforward:toggle",
+            )],
+            vec![cb("❮ Back", "cset:home")],
+        ]);
+        (text, keyboard)
+    }
+
     async fn manage_clones_screen(&self, owner_id: i64) -> (String, Value) {
         let clones = self.db.clones_of(owner_id).await;
         let text = if clones.is_empty() {
@@ -1572,7 +1886,8 @@ impl App {
         (text, kb(rows))
     }
 
-    fn customize_clone_screen(&self, clone: &CloneRow) -> (String, Value) {
+    async fn customize_clone_screen(&self, clone: &CloneRow) -> (String, Value) {
+        let settings = self.db.get_clone_settings(clone.id).await;
         let text = format!(
             "<b>{}</b>\n\n@{} — {}",
             sc("Customize clone"),
@@ -1584,7 +1899,13 @@ impl App {
             vec![cb("Start msg", "later"), cb("Force sub", &format!("fsub:view:{id}"))],
             vec![cb("Moderators", "later"), cb("Auto delete", "later")],
             vec![cb("No forward", "later"), cb("Access token", "later")],
-            vec![cb("Mode", "later"), cb("Deactivate", "later")],
+            vec![
+                cb("Mode", "later"),
+                cb(
+                    if settings.active { "Deactivate" } else { "Activate" },
+                    &format!("clone:toggle_active:{id}"),
+                ),
+            ],
             vec![
                 cb("Restart", &format!("clone:restart:{id}")),
                 cb("Stats", &format!("clone:stats:{id}")),
@@ -2144,6 +2465,58 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
         return Ok(());
     }
 
+    // Clone settings: deactivated clones ignore everything except the
+    // owner opening /settings (and its time input) to reactivate.
+    let clone_settings = match kind {
+        BotKind::Clone { clone_id, .. } => Some(app.db.get_clone_settings(clone_id).await),
+        BotKind::Main => None,
+    };
+    if let (BotKind::Clone { clone_id, owner_id }, Some(settings)) = (kind, &clone_settings) {
+        if !settings.active {
+            let awaiting_time = command.is_none()
+                && user_id == owner_id
+                && matches!(
+                    app.db.get_awaiting_action(user_id).await,
+                    Some((ref action, cid)) if action == "cset_autodel_time" && cid == clone_id
+                );
+            if !(user_id == owner_id && (command.as_deref() == Some("settings") || awaiting_time)) {
+                return Ok(());
+            }
+        }
+        // Auto-delete time input (clone owner, from clone settings).
+        if command.is_none() && user_id == owner_id {
+            if let Some((action, cid)) = app.db.get_awaiting_action(user_id).await {
+                if action == "cset_autodel_time" && cid == clone_id {
+                    let back_kb = Some(kb(vec![vec![cb("❮ Back", "cset:autodel")]]));
+                    match text.parse::<i64>() {
+                        Ok(minutes) if (1..=10080).contains(&minutes) => {
+                            app.db.clear_awaiting_action(user_id).await;
+                            let mut settings = settings.clone();
+                            settings.auto_delete_minutes = minutes;
+                            app.db.put_clone_settings(clone_id, &settings).await;
+                            let (text, keyboard) = app.clone_autodel_screen(&settings);
+                            bot.send(
+                                chat_id,
+                                &format!("✅ Auto delete time set to {minutes} minutes.\n\n{text}"),
+                                Some(keyboard),
+                            )
+                            .await?;
+                        }
+                        _ => {
+                            bot.send(
+                                chat_id,
+                                "⚠️ Send the time in minutes\nas a number (1 to 10080).",
+                                back_kb,
+                            )
+                            .await?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     // Force-sub channel submission (main bot, clone owner).
     if kind == BotKind::Main && command.is_none() {
         if let Some((action, clone_id)) = app.db.get_awaiting_action(user_id).await {
@@ -2165,7 +2538,9 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
     // (clone owner only). Checked before /genlink so forwards meant
     // for the batch are never swallowed by a genlink session.
     if let BotKind::Clone { clone_id, owner_id } = kind {
-        if command.is_none() && user_id == owner_id {
+        let allowed = user_id == owner_id
+            || clone_settings.as_ref().map(|s| s.mode == "public").unwrap_or(false);
+        if command.is_none() && allowed {
             if let Some(session) = app.db.batch_get(clone_id, user_id).await {
                 if now_epoch() > session.expires_at {
                     app.db.batch_delete(clone_id, user_id).await;
@@ -2184,7 +2559,9 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
     // Active /genlink session collects stored messages (clone owner only).
     // Sessions live in the database: restart-safe and multi-instance safe.
     if let BotKind::Clone { clone_id, owner_id } = kind {
-        if command.is_none() && user_id == owner_id {
+        let allowed = user_id == owner_id
+            || clone_settings.as_ref().map(|s| s.mode == "public").unwrap_or(false);
+        if command.is_none() && allowed {
             if let Some(mut session) = app.db.genlink_get(clone_id, user_id).await {
                 if now_epoch() > session.expires_at {
                     app.db.genlink_delete(clone_id, user_id).await;
@@ -2239,10 +2616,22 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
             let (text, keyboard) = app.help_screen(kind);
             bot.send(chat_id, &text, Some(keyboard)).await?;
         }
-        Some("settings") => {
-            let (text, keyboard) = app.settings_screen();
-            bot.send(chat_id, &text, Some(keyboard)).await?;
-        }
+        Some("settings") => match kind {
+            BotKind::Main => {
+                let (text, keyboard) = app.settings_screen();
+                bot.send(chat_id, &text, Some(keyboard)).await?;
+            }
+            BotKind::Clone { owner_id, .. } => {
+                if user_id != owner_id {
+                    bot.send(chat_id, "Only the clone owner can change\nsettings here.", None)
+                        .await?;
+                    return Ok(());
+                }
+                let settings = clone_settings.clone().unwrap_or_default();
+                let (text, keyboard) = app.clone_settings_screen(&settings);
+                bot.send(chat_id, &text, Some(keyboard)).await?;
+            }
+        },
         Some("genlink") => match kind {
             BotKind::Main => {
                 bot.send(
@@ -2253,8 +2642,10 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 .await?;
             }
             BotKind::Clone { clone_id, owner_id } => {
-                if user_id != owner_id {
-                    bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
+                let allowed = user_id == owner_id
+                    || clone_settings.as_ref().map(|s| s.mode == "public").unwrap_or(false);
+                if !allowed {
+                    bot.send(chat_id, "This clone is in Private mode.\nOnly the owner and moderators can\ngenerate shareable links here.", None).await?;
                     return Ok(());
                 }
                 app.db.batch_delete(clone_id, user_id).await;
@@ -2287,8 +2678,10 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 .await?;
             }
             BotKind::Clone { clone_id, owner_id } => {
-                if user_id != owner_id {
-                    bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
+                let allowed = user_id == owner_id
+                    || clone_settings.as_ref().map(|s| s.mode == "public").unwrap_or(false);
+                if !allowed {
+                    bot.send(chat_id, "This clone is in Private mode.\nOnly the owner and moderators can\ngenerate shareable links here.", None).await?;
                     return Ok(());
                 }
                 app.db.genlink_delete(clone_id, user_id).await;
@@ -2309,10 +2702,8 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
         },
         Some("cancel") => {
             let mut cancelled = false;
-            if let BotKind::Clone { clone_id, owner_id } = kind {
-                if user_id == owner_id
-                    && app.db.batch_get(clone_id, user_id).await.is_some()
-                {
+            if let BotKind::Clone { clone_id, .. } = kind {
+                if app.db.batch_get(clone_id, user_id).await.is_some() {
                     app.db.batch_delete(clone_id, user_id).await;
                     cancelled = true;
                 }
@@ -2448,7 +2839,7 @@ async fn handle_batch_forward(
     app: &Arc<App>,
     bot: &Bot,
     clone_id: i64,
-    owner_id: i64,
+    _owner_id: i64,
     chat_id: i64,
     user_id: i64,
     msg: &Value,
@@ -2585,7 +2976,7 @@ async fn handle_batch_forward(
         return Ok(());
     }
     let stored = items.len();
-    let Some(code) = save_link_retry(app, clone_id, owner_id, &items).await else {
+    let Some(code) = save_link_retry(app, clone_id, user_id, &items).await else {
         bot.edit(
             chat_id,
             progress_id,
@@ -2830,9 +3221,23 @@ async fn deliver_link(
     }
     match app.db.link_items(code, clone_id).await {
         Some(items) if !items.is_empty() => {
+            let settings = app.db.get_clone_settings(clone_id).await;
             for item in &items {
-                if let Err(e) = bot.send_stored(chat_id, item).await {
-                    eprintln!("[@{}] stored send failed: {e:#}", bot.username);
+                match bot.send_stored(chat_id, item, settings.no_forward).await {
+                    Ok(Some(message_id)) if settings.auto_delete_enabled => {
+                        app.db
+                            .add_pending_delete(
+                                clone_id,
+                                chat_id,
+                                message_id,
+                                now_epoch() + settings.auto_delete_minutes * 60,
+                            )
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("[@{}] stored send failed: {e:#}", bot.username);
+                    }
                 }
             }
         }
@@ -2981,7 +3386,114 @@ async fn handle_callback(
         return Ok(());
     }
 
+    if data == "settings" {
+        if let BotKind::Clone { owner_id, .. } = kind {
+            if user_id != owner_id {
+                bot.answer(callback_id, Some("Only the clone owner can change settings."), true)
+                    .await;
+                return Ok(());
+            }
+        }
+    }
+
     match data.as_str() {
+        "cstats" => {
+            match kind {
+                BotKind::Clone { clone_id, owner_id } => {
+                    if user_id != owner_id {
+                        bot.answer(
+                            callback_id,
+                            Some("Only the clone owner can see stats."),
+                            true,
+                        )
+                        .await;
+                    } else {
+                        let (users, links, items) = app.db.clone_stats(clone_id).await;
+                        bot.answer(
+                            callback_id,
+                            Some(&format!(
+                                "@{}\nUsers: {users}\nLinks: {links}\nFiles: {items}",
+                                bot.username
+                            )),
+                            true,
+                        )
+                        .await;
+                    }
+                }
+                BotKind::Main => {
+                    bot.answer(callback_id, Some("Stats are for the bot owner only."), true)
+                        .await;
+                }
+            }
+        }
+        _ if data.starts_with("cset:") => {
+            let (clone_id, owner_id) = match kind {
+                BotKind::Clone { clone_id, owner_id } => (clone_id, owner_id),
+                BotKind::Main => {
+                    bot.answer(callback_id, Some("Open your clone bot for these settings."), true)
+                        .await;
+                    return Ok(());
+                }
+            };
+            if user_id != owner_id {
+                bot.answer(callback_id, Some("Only the clone owner can change settings."), true)
+                    .await;
+                return Ok(());
+            }
+            bot.answer(callback_id, None, false).await;
+            let mut settings = app.db.get_clone_settings(clone_id).await;
+            let (text, keyboard) = match data.as_str() {
+                "cset:home" => {
+                    app.db.clear_awaiting_action(user_id).await;
+                    app.clone_settings_screen(&settings)
+                }
+                "cset:mode" => app.clone_mode_screen(&settings),
+                "cset:mode:toggle" => {
+                    settings.mode = if settings.mode == "public" {
+                        "private".into()
+                    } else {
+                        "public".into()
+                    };
+                    app.db.put_clone_settings(clone_id, &settings).await;
+                    app.clone_mode_screen(&settings)
+                }
+                "cset:active" => app.clone_active_screen(&settings),
+                "cset:active:toggle" => {
+                    settings.active = !settings.active;
+                    app.db.put_clone_settings(clone_id, &settings).await;
+                    app.clone_active_screen(&settings)
+                }
+                "cset:autodel" => {
+                    app.db.clear_awaiting_action(user_id).await;
+                    app.clone_autodel_screen(&settings)
+                }
+                "cset:autodel:toggle" => {
+                    settings.auto_delete_enabled = !settings.auto_delete_enabled;
+                    app.db.put_clone_settings(clone_id, &settings).await;
+                    app.clone_autodel_screen(&settings)
+                }
+                "cset:autodel:time" => {
+                    app.db
+                        .set_awaiting_action(user_id, "cset_autodel_time", clone_id)
+                        .await;
+                    (
+                        format!(
+                            "<b><u>Auto Delete</u></b>\n\n<i>Send the auto delete time in minutes as a number (1 to 10080). Current: {} minutes.</i>",
+                            settings.auto_delete_minutes
+                        ),
+                        kb(vec![vec![cb("❮ Back", "cset:autodel")]]),
+                    )
+                }
+                "cset:noforward" => app.clone_noforward_screen(&settings),
+                "cset:noforward:toggle" => {
+                    settings.no_forward = !settings.no_forward;
+                    app.db.put_clone_settings(clone_id, &settings).await;
+                    app.clone_noforward_screen(&settings)
+                }
+                _ => app.clone_settings_screen(&settings),
+            };
+            bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+        }
         "later" => {
             bot.answer(callback_id, Some("Coming in a later update."), false).await;
         }
@@ -3006,7 +3518,17 @@ async fn handle_callback(
             let (text, keyboard) = match data.as_str() {
                 "help" => app.help_screen(kind),
                 "about" => app.about_screen(bot, kind, &main_username),
-                "settings" => app.settings_screen(),
+                "settings" => match kind {
+                    BotKind::Main => app.settings_screen(),
+                    BotKind::Clone { clone_id, owner_id } => {
+                        if user_id == owner_id {
+                            let settings = app.db.get_clone_settings(clone_id).await;
+                            app.clone_settings_screen(&settings)
+                        } else {
+                            app.help_screen(kind)
+                        }
+                    }
+                },
                 "clone:list" => app.manage_clones_screen(user_id).await,
                 "clone:new" => {
                     app.db.set_awaiting(user_id).await;
@@ -3024,20 +3546,45 @@ async fn handle_callback(
         _ if data.starts_with("clone:view:") => {
             bot.answer(callback_id, None, false).await;
             if let Some(clone) = owned_clone(app, &data, user_id).await {
-                let (text, keyboard) = app.customize_clone_screen(&clone);
+                let (text, keyboard) = app.customize_clone_screen(&clone).await;
                 bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
             }
         }
         _ if data.starts_with("clone:stats:") => {
             match owned_clone(app, &data, user_id).await {
                 Some(clone) => {
-                    let (users, links) = app.db.clone_stats(clone.id).await;
+                    let (users, links, items) = app.db.clone_stats(clone.id).await;
                     bot.answer(
                         callback_id,
-                        Some(&format!("@{}\nUsers: {users}\nLinks: {links}", clone.username)),
+                        Some(&format!(
+                            "@{}\nUsers: {users}\nLinks: {links}\nFiles: {items}",
+                            clone.username
+                        )),
                         true,
                     )
                     .await;
+                }
+                None => bot.answer(callback_id, Some("Clone not found."), true).await,
+            }
+        }
+        _ if data.starts_with("clone:toggle_active:") => {
+            match owned_clone(app, &data, user_id).await {
+                Some(clone) => {
+                    let mut settings = app.db.get_clone_settings(clone.id).await;
+                    settings.active = !settings.active;
+                    app.db.put_clone_settings(clone.id, &settings).await;
+                    bot.answer(
+                        callback_id,
+                        Some(if settings.active {
+                            "Clone activated ✅"
+                        } else {
+                            "Clone deactivated ❌"
+                        }),
+                        false,
+                    )
+                    .await;
+                    let (text, keyboard) = app.customize_clone_screen(&clone).await;
+                    bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
                 }
                 None => bot.answer(callback_id, Some("Clone not found."), true).await,
             }
@@ -3209,12 +3756,13 @@ async fn handle_callback(
         }
         "batch:cancel" => {
             if let BotKind::Clone { clone_id, owner_id } = kind {
-                if user_id == owner_id {
+                let settings = app.db.get_clone_settings(clone_id).await;
+                if user_id == owner_id || settings.mode == "public" {
                     app.db.batch_delete(clone_id, user_id).await;
                     bot.answer(callback_id, Some("Cancelled."), false).await;
                     bot.edit(chat_id, message_id, "❌ Batch cancelled.", None).await?;
                 } else {
-                    bot.answer(callback_id, Some("Only the bot owner can do this."), true)
+                    bot.answer(callback_id, Some("This clone is in Private mode."), true)
                         .await;
                 }
             } else {
@@ -3273,8 +3821,9 @@ async fn handle_genlink_callback(
             return Ok(());
         }
     };
-    if user_id != owner_id {
-        bot.answer(callback_id, Some("Only the bot owner can do this."), true).await;
+    let settings = app.db.get_clone_settings(clone_id).await;
+    if user_id != owner_id && settings.mode != "public" {
+        bot.answer(callback_id, Some("This clone is in Private mode."), true).await;
         return Ok(());
     }
     match data {
@@ -3308,7 +3857,7 @@ async fn handle_genlink_callback(
                     app.db.genlink_delete(clone_id, user_id).await;
                     // Random code (never a raw file_id), retry on collision.
                     let Some(code) =
-                        save_link_retry(app, clone_id, owner_id, &s.items).await
+                        save_link_retry(app, clone_id, user_id, &s.items).await
                     else {
                         bot.answer(
                             callback_id,
@@ -3342,6 +3891,30 @@ async fn handle_genlink_callback(
     Ok(())
 }
 
+/// Deletes delivered messages whose auto-delete time has come.
+/// Schedule lives in the DB, so restarts never lose a pending delete.
+async fn auto_delete_worker(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        for (clone_id, chat_id, message_id) in app.db.due_pending_deletes(now_epoch()).await {
+            if let Some(clone) = app.db.clone_by_id(clone_id).await {
+                if let Ok(token) = decrypt_token(&app.config.encryption_key, &clone.token_enc) {
+                    let bot = Bot::new(token, app.http.clone());
+                    let _ = bot
+                        .call(
+                            "deleteMessage",
+                            json!({ "chat_id": chat_id, "message_id": message_id }),
+                        )
+                        .await;
+                }
+            }
+            app.db
+                .remove_pending_delete(clone_id, chat_id, message_id)
+                .await;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -3369,6 +3942,7 @@ async fn main() -> Result<()> {
         main_fsub_channel: Mutex::new(None),
     });
     tokio::spawn(supervisor(app.clone(), supervisor_rx));
+    tokio::spawn(auto_delete_worker(app.clone()));
 
     let mut main_bot = Bot::new(app.config.main_token.clone(), http);
     let me = main_bot

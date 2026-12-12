@@ -66,6 +66,15 @@ Clone owners can run `/batch`, forward the first and last message from
 their channel, and get one shareable link for the whole range (up to 200
 messages). Files are delivered in order, behind the same force-sub gate.
 
+## Clone settings
+
+Clone owners get `/settings` inside their own clone bot: **Mode**
+(Public — anyone can generate links, or Private — owner only),
+**Auto Delete** (delivered files delete themselves after a set time,
+30 minutes by default), **No Forward** (protect content on delivery),
+and **Deactivate/Activate** without deleting data. Clone stats are in
+the clone's Help screen, visible to the owner only.
+
 ## Force Sub
 
 Every clone can force-sub up to **10 channels**. Each channel has its own
@@ -75,8 +84,7 @@ channel they have not joined yet, plus Try Again. The main bot itself
 always force-subs its update channel.
 
 Coming later, one at a time: access token, special/universal links,
-`/batch`, broadcast, moderators, auto-delete, protect content, custom
-caption/button, link shortener.
+`/batch`, broadcast, moderators, custom caption/button, link shortener.
 
 ## Run it yourself
 

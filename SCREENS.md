@@ -46,8 +46,9 @@ Moderator commands:
  /broadcast — broadcast a message (later)
  /ban, /unban — ban or unban a user (later)
 ```
-Buttons: [SETTINGS] [STATS] / [BACK]
-(STATS = popup with total users, owner only)
+Buttons: [SETTINGS] [STATS] / [BACK] (both bots)
+(Main STATS = total users, main owner only; clone STATS =
+this clone's users/links/files, clone owner only)
 
 ### 3. ABOUT
 ```
@@ -89,7 +90,9 @@ Invalid: "⚠️ That token did not work. Copy the full token from
 Duplicate: "⚠️ @YourFileStoreBot is already a clone here. Send a
 token for a different bot." Buttons: [MY CLONE BOT] [CANCEL]
 
-### 7. SETTINGS (/settings or HELP → SETTINGS)
+### 7. SETTINGS — main bot (/settings or HELP → SETTINGS)
+Clone bot /settings is different: see §17 (only Mode,
+Auto Delete, No Forward, Deactivate/Activate).
 Full-width rows, Layout:
 - [MY CLONE BOT 🤖]
 - [LINK SHORTENER 📎]      (later)
@@ -115,7 +118,7 @@ Grid layout; v0.1 ships the marked ones, rest come later:
 - [START MSG] (later) [FORCE SUB]    (live)
 - [MODERATORS] [AUTO DELETE]         (later)
 - [NO FORWARD] [ACCESS TOKEN]        (later)
-- [MODE] [DEACTIVATE]                (later)
+- [MODE] (later) [DEACTIVATE|ACTIVATE] (live toggle)
 - [RESTART] [STATS]                  (v0.1)
 - [DELETE]                           (v0.1, confirm Yes Sure | No)
 - [BACK]
@@ -203,7 +206,7 @@ cannot check membership it fails open.
 Ignored silently, Storing happens only
 through /genlink and /batch.
 
-### 16. /batch (clone owner only)
+### 16. /batch (clone owner; anyone in Public mode)
 ```
 Batch link
 
@@ -231,13 +234,41 @@ https://t.me/YourFileStoreBot?start=<code>
 ```
 Buttons: [➦ SHARE URL]
 Session expires after 5 minutes (refreshed after the first
-forward). Non-owner gets the same owner-only reply as /genlink;
-main bot /batch replies files are stored in clones. Force sub
-gate applies on delivery like any other link.
+forward). In Private mode (default) only the owner can use
+/genlink and /batch; in Public mode any user can. Main bot
+/batch replies files are stored in clones. Force sub gate
+applies on delivery like any other link.
+
+### 17. Clone settings (clone bot, owner only)
+Clone Help shows [SETTINGS] [STATS] like the main bot. Clone
+Stats is a popup with this clone's users/links/files, owner
+only (others: "Only the clone owner can see stats.").
+Clone /settings has ONLY four settings:
+[CLONE MODE] [AUTO DELETE] [NO FORWARD] [DEACTIVATE|ACTIVATE]
+[❮ BACK]. Each sub-screen: underlined heading, italic
+explanation, status line, action button, [❮ BACK].
+- Clone Mode: Public (any user can generate links) / Private
+  (owner + moderators), "- Current Mode: X",
+  [MAKE PRIVATE|MAKE PUBLIC]. Default: Private.
+- Auto Delete: delete delivered messages after X minutes
+  (default 30, customizable 1-10080 via Set time),
+  "- Status: Enabled ✅/Disabled ❌", [ENABLE ✅|DISABLE ❌]
+  [SET TIME]. Schedule persisted; background worker deletes.
+- No Forward: delivered messages use protect_content,
+  "- Status: Enabled ✅/Disabled ❌", [ENABLE ✅|DISABLE ❌].
+- Deactivate/Activate: deactivated clone ignores all updates
+  except owner /settings + settings callbacks (reactivate)
+  and main-bot management. Note text mentions 20-day
+  auto-deactivate (not implemented). Main bot Customize also
+  has an Activate/Deactivate toggle for the clone.
 
 ## Callback data (stable, <=64 bytes)
 menu:home, help, about, settings, stats, clone:new, clone:list,
 clone:view:<id>, clone:restart:<id>, clone:stats:<id>,
+clone:toggle_active:<id>, cstats, cset:home, cset:mode,
+cset:mode:toggle, cset:active, cset:active:toggle,
+cset:autodel, cset:autodel:toggle, cset:autodel:time,
+cset:noforward, cset:noforward:toggle,
 clone:del:<id>, clone:del_yes:<id>, flow:cancel, later,
 genlink:generate, genlink:cancel, genlink:pause, genlink:resume,
 fsub:view:<id>, fsub:add:<id>, fsub:chan:<clone>:<channel>,
