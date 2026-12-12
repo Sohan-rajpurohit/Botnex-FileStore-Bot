@@ -48,9 +48,17 @@ multi-instance safe), flood-wait (`retry_after`) handling, and a clone
 cache for webhook routing. Run multiple instances behind a load balancer
 with MongoDB + webhooks for horizontal scale.
 
-Coming later, one at a time: Force Sub, access token, special/universal
-links, `/batch`, broadcast, moderators, auto-delete, protect content,
-custom caption/button, link shortener.
+## Force Sub
+
+Every clone can force-sub up to **10 channels**. Each channel has its own
+mode — **Join** or **Request to Join** (in request mode, sending the join
+request is enough to get the files). Users see a Join button for every
+channel they have not joined yet, plus Try Again. The main bot itself
+always force-subs its update channel.
+
+Coming later, one at a time: access token, special/universal links,
+`/batch`, broadcast, moderators, auto-delete, protect content, custom
+caption/button, link shortener.
 
 ## Run it yourself
 

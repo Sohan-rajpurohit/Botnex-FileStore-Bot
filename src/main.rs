@@ -402,7 +402,18 @@ impl SqliteDb {
                  counter_message_id INTEGER, expires_at INTEGER NOT NULL,
                  PRIMARY KEY (clone_id, user_id));
              CREATE TABLE IF NOT EXISTS awaiting_token (
-                 user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL);",
+                 user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS clone_fsubs (
+                 clone_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                 title TEXT, link TEXT, mode TEXT NOT NULL DEFAULT 'join',
+                 PRIMARY KEY (clone_id, channel_id));
+             CREATE TABLE IF NOT EXISTS join_requests (
+                 clone_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                 user_id INTEGER NOT NULL,
+                 PRIMARY KEY (clone_id, channel_id, user_id));
+             CREATE TABLE IF NOT EXISTS awaiting_action (
+                 user_id INTEGER PRIMARY KEY, action TEXT NOT NULL,
+                 clone_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -685,6 +696,100 @@ impl SqliteDb {
         let _ = conn.execute(
             "DELETE FROM genlink_sessions WHERE clone_id=?1 AND user_id=?2",
             params![clone_id, user_id],
+        );
+    }
+
+    async fn list_fsubs(&self, clone_id: i64) -> Vec<(i64, String, String, String)> {
+        let conn = self.0.lock().await;
+        let mut stmt = match conn.prepare(
+            "SELECT channel_id, title, link, mode FROM clone_fsubs
+             WHERE clone_id=?1 ORDER BY rowid",
+        ) {
+            Ok(st) => st,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![clone_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "join".into()),
+            ))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+    async fn add_fsub(&self, clone_id: i64, channel_id: i64, title: &str, link: &str, mode: &str) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO clone_fsubs (clone_id, channel_id, title, link, mode)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(clone_id, channel_id) DO UPDATE SET
+                 title=?3, link=?4, mode=?5",
+            params![clone_id, channel_id, title, link, mode],
+        );
+    }
+    async fn remove_fsub(&self, clone_id: i64, channel_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM clone_fsubs WHERE clone_id=?1 AND channel_id=?2",
+            params![clone_id, channel_id],
+        );
+    }
+    async fn set_fsub_mode(&self, clone_id: i64, channel_id: i64, mode: &str) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "UPDATE clone_fsubs SET mode=?3 WHERE clone_id=?1 AND channel_id=?2",
+            params![clone_id, channel_id, mode],
+        );
+    }
+    async fn record_join_request(&self, clone_id: i64, channel_id: i64, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO join_requests (clone_id, channel_id, user_id)
+             VALUES (?1,?2,?3)",
+            params![clone_id, channel_id, user_id],
+        );
+    }
+    async fn has_join_request(&self, clone_id: i64, channel_id: i64, user_id: i64) -> bool {
+        let conn = self.0.lock().await;
+        conn.query_row(
+            "SELECT 1 FROM join_requests
+             WHERE clone_id=?1 AND channel_id=?2 AND user_id=?3",
+            params![clone_id, channel_id, user_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+    async fn set_awaiting_action(&self, user_id: i64, action: &str, clone_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO awaiting_action (user_id, action, clone_id, expires_at)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 action=?2, clone_id=?3, expires_at=?4",
+            params![user_id, action, clone_id, now_epoch() + 600],
+        );
+    }
+    async fn get_awaiting_action(&self, user_id: i64) -> Option<(String, i64)> {
+        let conn = self.0.lock().await;
+        conn.query_row(
+            "SELECT action, clone_id FROM awaiting_action
+             WHERE user_id=?1 AND expires_at>?2",
+            params![user_id, now_epoch()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+    async fn clear_awaiting_action(&self, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM awaiting_action WHERE user_id=?1",
+            params![user_id],
         );
     }
 }
@@ -976,6 +1081,121 @@ impl MongoDb {
             .delete_one(mongodb::bson::doc! { "_id": format!("{clone_id}:{user_id}") })
             .await;
     }
+
+    async fn list_fsubs(&self, clone_id: i64) -> Vec<(i64, String, String, String)> {
+        use futures_util::TryStreamExt;
+        use mongodb::bson::doc;
+        let mut out = Vec::new();
+        if let Ok(mut cursor) = self
+            .coll("clone_fsubs")
+            .find(doc! { "clone_id": clone_id })
+            .await
+        {
+            while let Ok(Some(d)) = cursor.try_next().await {
+                if let Ok(channel_id) = d.get_i64("channel_id") {
+                    out.push((
+                        channel_id,
+                        d.get_str("title").unwrap_or_default().to_string(),
+                        d.get_str("link").unwrap_or_default().to_string(),
+                        d.get_str("mode").unwrap_or("join").to_string(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+    async fn add_fsub(&self, clone_id: i64, channel_id: i64, title: &str, link: &str, mode: &str) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("clone_fsubs")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{channel_id}") },
+                doc! { "$set": {
+                    "clone_id": clone_id,
+                    "channel_id": channel_id,
+                    "title": title,
+                    "link": link,
+                    "mode": mode,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn remove_fsub(&self, clone_id: i64, channel_id: i64) {
+        let _ = self
+            .coll("clone_fsubs")
+            .delete_one(mongodb::bson::doc! { "_id": format!("{clone_id}:{channel_id}") })
+            .await;
+    }
+    async fn set_fsub_mode(&self, clone_id: i64, channel_id: i64, mode: &str) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("clone_fsubs")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{channel_id}") },
+                doc! { "$set": { "mode": mode } },
+            )
+            .await;
+    }
+    async fn record_join_request(&self, clone_id: i64, channel_id: i64, user_id: i64) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("join_requests")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{channel_id}:{user_id}") },
+                doc! { "$set": {
+                    "clone_id": clone_id,
+                    "channel_id": channel_id,
+                    "user_id": user_id,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn has_join_request(&self, clone_id: i64, channel_id: i64, user_id: i64) -> bool {
+        self.coll("join_requests")
+            .find_one(mongodb::bson::doc! {
+                "_id": format!("{clone_id}:{channel_id}:{user_id}")
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+    async fn set_awaiting_action(&self, user_id: i64, action: &str, clone_id: i64) {
+        use mongodb::bson::doc;
+        let _ = self
+            .coll("awaiting_action")
+            .update_one(
+                doc! { "_id": user_id },
+                doc! { "$set": {
+                    "action": action,
+                    "clone_id": clone_id,
+                    "expires_at": now_epoch() + 600,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn get_awaiting_action(&self, user_id: i64) -> Option<(String, i64)> {
+        use mongodb::bson::doc;
+        let d = self
+            .coll("awaiting_action")
+            .find_one(doc! { "_id": user_id, "expires_at": { "$gt": now_epoch() } })
+            .await
+            .ok()
+            .flatten()?;
+        Some((
+            d.get_str("action").ok()?.to_string(),
+            d.get_i64("clone_id").ok()?,
+        ))
+    }
+    async fn clear_awaiting_action(&self, user_id: i64) {
+        let _ = self
+            .coll("awaiting_action")
+            .delete_one(mongodb::bson::doc! { "_id": user_id })
+            .await;
+    }
 }
 
 // Unified Db dispatch ---------------------------------------------------------
@@ -1028,6 +1248,15 @@ impl Db {
     delegate!(genlink_get, Option<GenlinkSession>, clone_id: i64, user_id: i64);
     delegate!(genlink_put, (), clone_id: i64, user_id: i64, s: &GenlinkSession);
     delegate!(genlink_delete, (), clone_id: i64, user_id: i64);
+    delegate!(list_fsubs, Vec<(i64, String, String, String)>, clone_id: i64);
+    delegate!(add_fsub, (), clone_id: i64, channel_id: i64, title: &str, link: &str, mode: &str);
+    delegate!(remove_fsub, (), clone_id: i64, channel_id: i64);
+    delegate!(set_fsub_mode, (), clone_id: i64, channel_id: i64, mode: &str);
+    delegate!(record_join_request, (), clone_id: i64, channel_id: i64, user_id: i64);
+    delegate!(has_join_request, bool, clone_id: i64, channel_id: i64, user_id: i64);
+    delegate!(set_awaiting_action, (), user_id: i64, action: &str, clone_id: i64);
+    delegate!(get_awaiting_action, Option<(String, i64)>, user_id: i64);
+    delegate!(clear_awaiting_action, (), user_id: i64);
 }
 
 
@@ -1091,6 +1320,8 @@ struct App {
     /// so a remote MongoDB never adds latency to replies.
     seen_users: Mutex<HashSet<i64>>,
     seen_clone_users: Mutex<HashSet<(i64, i64)>>,
+    /// Cached @Purohit_Bots channel id for the main-bot force-sub gate.
+    main_fsub_channel: Mutex<Option<i64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,7 +1478,7 @@ impl App {
         );
         let id = clone.id;
         let keyboard = kb(vec![
-            vec![cb("Start msg", "later"), cb("Force sub", "later")],
+            vec![cb("Start msg", "later"), cb("Force sub", &format!("fsub:view:{id}"))],
             vec![cb("Moderators", "later"), cb("Auto delete", "later")],
             vec![cb("No forward", "later"), cb("Access token", "later")],
             vec![cb("Mode", "later"), cb("Deactivate", "later")],
@@ -1259,6 +1490,76 @@ impl App {
             vec![cb("Back", "clone:list")],
         ]);
         (text, keyboard)
+    }
+
+    async fn fsub_screen(&self, clone: &CloneRow) -> (String, Value) {
+        let id = clone.id;
+        let channels = self.db.list_fsubs(id).await;
+        let mut text = format!(
+            "<b>{}</b> ({}/10)\n\n@{} — {}\n\nUsers must join these channels\nbefore opening file links.",
+            sc("Force sub"),
+            channels.len(),
+            esc(&clone.username),
+            esc(&clone.name)
+        );
+        if channels.is_empty() {
+            text.push_str("\n\nNot set yet. Add a channel to start.");
+        }
+        let mut rows: Vec<Vec<Value>> = channels
+            .iter()
+            .map(|(channel_id, title, _link, mode)| {
+                let label = if mode == "request" {
+                    format!("{title} (request)")
+                } else {
+                    title.clone()
+                };
+                vec![cb(&label, &format!("fsub:chan:{id}:{channel_id}"))]
+            })
+            .collect();
+        if channels.len() < 10 {
+            rows.push(vec![cb("Add channel", &format!("fsub:add:{id}"))]);
+        } else {
+            text.push_str("\n\nLimit reached: 10 channels maximum.");
+        }
+        rows.push(vec![cb("Back", &format!("clone:view:{id}"))]);
+        (text, kb(rows))
+    }
+
+    async fn fsub_channel_screen(
+        &self,
+        clone: &CloneRow,
+        channel_id: i64,
+    ) -> Option<(String, Value)> {
+        let id = clone.id;
+        let channels = self.db.list_fsubs(id).await;
+        let (_, title, _link, mode) = channels
+            .iter()
+            .find(|(cid, _, _, _)| *cid == channel_id)?;
+        let mode_label = if mode == "request" {
+            "Request to join"
+        } else {
+            "Direct join"
+        };
+        let text = format!(
+            "<b>{}</b>\n\nChannel: <b>{}</b>\nID: <code>{}</code>\nMode: <b>{}</b>\n\nDirect join: user must be a member.\nRequest to join: sending a join\nrequest is enough, no approval wait.",
+            sc("Force sub channel"),
+            esc(title),
+            channel_id,
+            mode_label
+        );
+        let keyboard = kb(vec![
+            vec![cb(
+                "Toggle mode",
+                &format!("fsub:mode:{id}:{channel_id}"),
+            )],
+            vec![cb_style(
+                "Remove",
+                &format!("fsub:remove:{id}:{channel_id}"),
+                "danger",
+            )],
+            vec![cb("Back", &format!("fsub:view:{id}"))],
+        ]);
+        Some((text, keyboard))
     }
 
     fn create_clone_screen(&self) -> (String, Value) {
@@ -1312,7 +1613,7 @@ async fn set_webhook_retry(bot: &Bot, url: String, secret: String, max_conn: u64
                 json!({
                     "url": url,
                     "secret_token": secret,
-                    "allowed_updates": ["message", "callback_query"],
+                    "allowed_updates": ["message", "callback_query", "chat_join_request"],
                     "max_connections": max_conn,
                 }),
             )
@@ -1424,7 +1725,7 @@ async fn poll(app: Arc<App>, bot: Bot, kind: BotKind) {
     loop {
         let body = json!({
             "offset": offset, "timeout": 30,
-            "allowed_updates": ["message", "callback_query"],
+            "allowed_updates": ["message", "callback_query", "chat_join_request"],
         });
         match bot.call("getUpdates", body).await {
             Ok(updates) => {
@@ -1591,6 +1892,22 @@ async fn handle_webhook_conn(
 
 
 async fn handle_update(app: &Arc<App>, bot: &Bot, kind: BotKind, update: &Value) -> Result<()> {
+    if let Some(req) = update.get("chat_join_request") {
+        // Request-to-join force sub: remember the request so the user
+        // passes immediately, without waiting for approval.
+        let clone_id = match kind {
+            BotKind::Main => 0,
+            BotKind::Clone { clone_id, .. } => clone_id,
+        };
+        let channel_id = req["chat"]["id"].as_i64().unwrap_or(0);
+        let user_id = req["from"]["id"].as_i64().unwrap_or(0);
+        if channel_id != 0 && user_id != 0 {
+            app.db
+                .record_join_request(clone_id, channel_id, user_id)
+                .await;
+        }
+        return Ok(());
+    }
     if let Some(cbq) = update.get("callback_query") {
         return handle_callback(app, bot, kind, cbq).await;
     }
@@ -1603,6 +1920,83 @@ async fn handle_update(app: &Arc<App>, bot: &Bot, kind: BotKind, update: &Value)
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
+
+/// Definitive membership answer: Some(true/false). None = check failed
+/// for a non-membership reason (bot not admin, channel gone): callers
+/// fail open so a misconfiguration never locks everyone out.
+async fn is_channel_member(bot: &Bot, channel_id: i64, user_id: i64) -> Option<bool> {
+    let member = bot
+        .call(
+            "getChatMember",
+            json!({ "chat_id": channel_id, "user_id": user_id }),
+        )
+        .await;
+    match &member {
+        Ok(m) => Some(match m["status"].as_str().unwrap_or_default() {
+            "member" | "administrator" | "creator" => true,
+            "restricted" => m["is_member"].as_bool().unwrap_or(false),
+            _ => false,
+        }),
+        Err(e) => {
+            let msg = format!("{e:#}").to_lowercase();
+            if msg.contains("not a member")
+                || msg.contains("user not found")
+                || msg.contains("participant_id_invalid")
+            {
+                Some(false)
+            } else {
+                eprintln!("[@{}] fsub check failed, failing open: {e:#}", bot.username);
+                None
+            }
+        }
+    }
+}
+
+/// Main bot always force-subs @Purohit_Bots. Returns true when the user
+/// may proceed (member, join request sent, or check impossible).
+async fn main_gate_passes(app: &Arc<App>, bot: &Bot, user_id: i64) -> bool {
+    if user_id == app.config.owner_id {
+        return true;
+    }
+    let cached = *app.main_fsub_channel.lock().await;
+    let channel_id = match cached {
+        Some(id) => id,
+        None => {
+            match bot.call("getChat", json!({ "chat_id": "@Purohit_Bots" })).await {
+                Ok(chat) => {
+                    let id = chat["id"].as_i64().unwrap_or(0);
+                    if id == 0 {
+                        return true;
+                    }
+                    *app.main_fsub_channel.lock().await = Some(id);
+                    id
+                }
+                Err(e) => {
+                    eprintln!("main fsub channel resolve failed, failing open: {e:#}");
+                    return true;
+                }
+            }
+        }
+    };
+    if app.db.has_join_request(0, channel_id, user_id).await {
+        return true;
+    }
+    is_channel_member(bot, channel_id, user_id)
+        .await
+        .unwrap_or(true)
+}
+
+fn main_gate_screen() -> (String, Value) {
+    let text = format!(
+        "<b>{}</b>\n\nJoin <b>@Purohit_Bots</b> first,\nthen tap Try again to use this bot.",
+        sc("Join required")
+    );
+    let keyboard = kb(vec![
+        vec![url_btn("Join @Purohit_Bots", "https://t.me/Purohit_Bots")],
+        vec![cb("Try again", "main:retry")],
+    ]);
+    (text, keyboard)
+}
 
 async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -> Result<()> {
     if msg["chat"]["type"].as_str() != Some("private") {
@@ -1638,6 +2032,22 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
 
     let text = msg["text"].as_str().unwrap_or("").trim().to_string();
     let (command, arg) = parse_command(&text);
+
+    // Main bot always force-subs @Purohit_Bots (owner exempt).
+    if kind == BotKind::Main && !main_gate_passes(app, bot, user_id).await {
+        let (text, keyboard) = main_gate_screen();
+        bot.send(chat_id, &text, Some(keyboard)).await?;
+        return Ok(());
+    }
+
+    // Force-sub channel submission (main bot, clone owner).
+    if kind == BotKind::Main && command.is_none() {
+        if let Some((action, clone_id)) = app.db.get_awaiting_action(user_id).await {
+            if action == "fsub_add" {
+                return handle_fsub_add(app, bot, msg, clone_id).await;
+            }
+        }
+    }
 
     // Token submission (main bot create-clone flow).
     if kind == BotKind::Main
@@ -1780,6 +2190,161 @@ fn genlink_counter_screen(count: usize, paused: bool) -> (String, Value) {
     (text, keyboard)
 }
 
+/// Owner sent a channel for force-sub: resolve it with the CLONE bot and
+/// require the clone to be admin there before saving.
+async fn handle_fsub_add(
+    app: &Arc<App>,
+    bot: &Bot,
+    msg: &Value,
+    clone_id: i64,
+) -> Result<()> {
+    let chat_id = msg["chat"]["id"].as_i64().unwrap_or(0);
+    let user_id = msg["from"]["id"].as_i64().unwrap_or(0);
+    let cancel_kb = || Some(kb(vec![vec![cb("Cancel", "flow:cancel")]]));
+
+    let Some(clone) = app.db.clone_by_id(clone_id).await else {
+        app.db.clear_awaiting_action(user_id).await;
+        bot.send(chat_id, "⚠️ Clone not found.", None).await?;
+        return Ok(());
+    };
+    if clone.owner_id != user_id {
+        app.db.clear_awaiting_action(user_id).await;
+        return Ok(());
+    }
+
+    // Channel reference: forwarded message, @username, t.me link or -100 id.
+    let text = msg["text"].as_str().unwrap_or("").trim().to_string();
+    let chat_ref: Value = if let Some(fid) = msg["forward_from_chat"]["id"].as_i64() {
+        json!(fid)
+    } else if let Some(id) = text.parse::<i64>().ok().filter(|id| *id < 0) {
+        json!(id)
+    } else {
+        let name = text
+            .trim()
+            .trim_start_matches("https://t.me/")
+            .trim_start_matches("http://t.me/")
+            .trim_start_matches("t.me/")
+            .trim_start_matches('@')
+            .split(['/', '?'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bot.send(
+                chat_id,
+                "⚠️ Send the channel @username, its -100… id,\nor forward a message from the channel.",
+                cancel_kb(),
+            )
+            .await?;
+            return Ok(());
+        }
+        json!(format!("@{name}"))
+    };
+
+    let token = decrypt_token(&app.config.encryption_key, &clone.token_enc)?;
+    let clone_bot = Bot::new(token, app.http.clone());
+    let chat = match clone_bot
+        .call("getChat", json!({ "chat_id": chat_ref }))
+        .await
+    {
+        Ok(c) => c,
+        Err(_) => {
+            bot.send(
+                chat_id,
+                &format!(
+                    "⚠️ @{} cannot see that channel.\nMake @{} an admin there first,\nthen send it again.",
+                    esc(&clone.username),
+                    esc(&clone.username)
+                ),
+                cancel_kb(),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let channel_id = chat["id"].as_i64().unwrap_or(0);
+    let title = chat["title"].as_str().unwrap_or("Channel").to_string();
+
+    let member = clone_bot
+        .call(
+            "getChatMember",
+            json!({ "chat_id": channel_id, "user_id": clone.bot_id }),
+        )
+        .await;
+    let is_admin = member
+        .as_ref()
+        .map(|m| matches!(m["status"].as_str(), Some("administrator" | "creator")))
+        .unwrap_or(false);
+    if !is_admin {
+        bot.send(
+            chat_id,
+            &format!(
+                "⚠️ @{} is not an admin in <b>{}</b>.\nMake it an admin, then send\nthe channel again.",
+                esc(&clone.username),
+                esc(&title)
+            ),
+            cancel_kb(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let link = match chat["username"].as_str() {
+        Some(u) if !u.is_empty() => format!("https://t.me/{u}"),
+        _ => chat["invite_link"].as_str().unwrap_or_default().to_string(),
+    };
+    let existing = app.db.list_fsubs(clone_id).await;
+    if existing.iter().any(|(cid, _, _, _)| *cid == channel_id) {
+        bot.send(
+            chat_id,
+            &format!(
+                "⚠️ <b>{}</b> is already in the\nforce sub list of @{}.",
+                esc(&title),
+                esc(&clone.username)
+            ),
+            cancel_kb(),
+        )
+        .await?;
+        return Ok(());
+    }
+    if existing.len() >= 10 {
+        app.db.clear_awaiting_action(user_id).await;
+        bot.send(
+            chat_id,
+            "⚠️ Limit reached: 10 force sub\nchannels maximum. Remove one first.",
+            Some(kb(vec![vec![cb(
+                "Force sub",
+                &format!("fsub:view:{clone_id}"),
+            )]])),
+        )
+        .await?;
+        return Ok(());
+    }
+    app.db
+        .add_fsub(clone_id, channel_id, &title, &link, "join")
+        .await;
+    app.db.clear_awaiting_action(user_id).await;
+    bot.send(
+        chat_id,
+        &format!(
+            "✅ <b>{}</b> ({}/10)\n\n@{} visitors must now join\n<b>{}</b> before opening file links.\n\nMode: Direct join. Change it to\nRequest to join from the Force sub\nscreen if you want.",
+            sc("Force sub added"),
+            existing.len() + 1,
+            esc(&clone.username),
+            esc(&title)
+        ),
+        Some(kb(vec![vec![cb(
+            "Force sub",
+            &format!("fsub:view:{clone_id}"),
+        )]])),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn deliver_link(
     app: &Arc<App>,
     bot: &Bot,
@@ -1787,6 +2352,59 @@ async fn deliver_link(
     chat_id: i64,
     code: &str,
 ) -> Result<()> {
+    // Force-sub gate: visitor must satisfy every channel (up to 10).
+    // In a private chat chat_id == user_id; the clone owner always passes.
+    // Request mode passes as soon as a join request was sent.
+    let channels = app.db.list_fsubs(clone_id).await;
+    if !channels.is_empty() {
+        let owner_id = app
+            .db
+            .clone_by_id(clone_id)
+            .await
+            .map(|c| c.owner_id)
+            .unwrap_or(0);
+        if chat_id != owner_id {
+            let mut missing: Vec<&(i64, String, String, String)> = Vec::new();
+            for ch in &channels {
+                let (channel_id, _title, _link, mode) = ch;
+                if mode == "request"
+                    && app
+                        .db
+                        .has_join_request(clone_id, *channel_id, chat_id)
+                        .await
+                {
+                    continue;
+                }
+                match is_channel_member(bot, *channel_id, chat_id).await {
+                    Some(true) => {}
+                    Some(false) => missing.push(ch),
+                    None => {} // fail open per channel
+                }
+            }
+            if !missing.is_empty() {
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                let mut names = String::new();
+                for (_channel_id, title, link, _mode) in &missing {
+                    names.push_str(&format!("\n• <b>{}</b>", esc(title)));
+                    if !link.is_empty() {
+                        rows.push(vec![url_btn(&format!("Join {title}"), link)]);
+                    }
+                }
+                rows.push(vec![cb("Try again", &format!("fsub:retry:{code}"))]);
+                bot.send(
+                    chat_id,
+                    &format!(
+                        "<b>{}</b>\n\nJoin these channels first:{}\n\nThen tap Try again to get your files.",
+                        sc("Join required"),
+                        names
+                    ),
+                    Some(kb(rows)),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
     match app.db.link_items(code, clone_id).await {
         Some(items) if !items.is_empty() => {
             for item in &items {
@@ -1929,6 +2547,17 @@ async fn handle_callback(
         return Ok(());
     }
 
+    // Main bot always force-subs @Purohit_Bots (owner exempt).
+    if kind == BotKind::Main
+        && data != "main:retry"
+        && !main_gate_passes(app, bot, user_id).await
+    {
+        bot.answer(callback_id, Some("Join @Purohit_Bots first."), true).await;
+        let (text, keyboard) = main_gate_screen();
+        bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+        return Ok(());
+    }
+
     match data.as_str() {
         "later" => {
             bot.answer(callback_id, Some("Coming in a later update."), false).await;
@@ -1962,6 +2591,7 @@ async fn handle_callback(
                 }
                 "flow:cancel" => {
                     app.db.clear_awaiting(user_id).await;
+                    app.db.clear_awaiting_action(user_id).await;
                     app.home_screen(user, kind, &main_username)
                 }
                 _ => app.home_screen(user, kind, &main_username),
@@ -2050,6 +2680,110 @@ async fn handle_callback(
                 bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
             }
         }
+        _ if data.starts_with("fsub:retry:") => {
+            bot.answer(callback_id, None, false).await;
+            if let BotKind::Clone { clone_id, .. } = kind {
+                let code = data.trim_start_matches("fsub:retry:").to_string();
+                deliver_link(app, bot, clone_id, chat_id, &code).await?;
+            }
+        }
+        _ if data.starts_with("fsub:view:") => {
+            bot.answer(callback_id, None, false).await;
+            if kind == BotKind::Main {
+                if let Some(clone) = owned_clone(app, &data, user_id).await {
+                    let (text, keyboard) = app.fsub_screen(&clone).await;
+                    bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                }
+            }
+        }
+        _ if data.starts_with("fsub:add:") => {
+            bot.answer(callback_id, None, false).await;
+            if kind == BotKind::Main {
+                if let Some(clone) = owned_clone(app, &data, user_id).await {
+                    if app.db.list_fsubs(clone.id).await.len() >= 10 {
+                        let (text, keyboard) = app.fsub_screen(&clone).await;
+                        bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                        return Ok(());
+                    }
+                    app.db
+                        .set_awaiting_action(user_id, "fsub_add", clone.id)
+                        .await;
+                    let text = format!(
+                        "<b>{}</b>\n\n1. Make @{} an admin in your channel\n2. Forward any message from that\nchannel here — or send its\n@username / -100… id",
+                        sc("Add force sub channel"),
+                        esc(&clone.username)
+                    );
+                    bot.edit(
+                        chat_id,
+                        message_id,
+                        &text,
+                        Some(kb(vec![vec![cb("Cancel", "flow:cancel")]])),
+                    )
+                    .await?;
+                }
+            }
+        }
+        "main:retry" => {
+            if kind == BotKind::Main {
+                if main_gate_passes(app, bot, user_id).await {
+                    bot.answer(callback_id, Some("Welcome ✅"), false).await;
+                    let main_username = app.main_username.lock().await.clone();
+                    let (text, keyboard) = app.home_screen(user, kind, &main_username);
+                    bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                } else {
+                    bot.answer(callback_id, Some("Join the channel first."), true).await;
+                }
+            } else {
+                bot.answer(callback_id, None, false).await;
+            }
+        }
+        _ if data.starts_with("fsub:chan:") => {
+            bot.answer(callback_id, None, false).await;
+            if kind == BotKind::Main {
+                if let Some((clone, channel_id)) =
+                    owned_fsub_channel(app, &data, user_id).await
+                {
+                    if let Some((text, keyboard)) =
+                        app.fsub_channel_screen(&clone, channel_id).await
+                    {
+                        bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                    }
+                }
+            }
+        }
+        _ if data.starts_with("fsub:mode:") => {
+            bot.answer(callback_id, None, false).await;
+            if kind == BotKind::Main {
+                if let Some((clone, channel_id)) =
+                    owned_fsub_channel(app, &data, user_id).await
+                {
+                    let channels = app.db.list_fsubs(clone.id).await;
+                    if let Some((_, _, _, mode)) =
+                        channels.iter().find(|(cid, _, _, _)| *cid == channel_id)
+                    {
+                        let new_mode = if mode == "request" { "join" } else { "request" };
+                        app.db.set_fsub_mode(clone.id, channel_id, new_mode).await;
+                    }
+                    if let Some((text, keyboard)) =
+                        app.fsub_channel_screen(&clone, channel_id).await
+                    {
+                        bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                    }
+                }
+            }
+        }
+        _ if data.starts_with("fsub:remove:") => {
+            bot.answer(callback_id, None, false).await;
+            if kind == BotKind::Main {
+                if let Some((clone, channel_id)) =
+                    owned_fsub_channel(app, &data, user_id).await
+                {
+                    app.db.remove_fsub(clone.id, channel_id).await;
+                    let (text, keyboard) = app.fsub_screen(&clone).await;
+                    bot.edit(chat_id, message_id, &text, Some(keyboard)).await?;
+                }
+            }
+        }
         _ if data.starts_with("genlink:") => {
             handle_genlink_callback(app, bot, kind, callback_id, &data, user_id, chat_id, message_id)
                 .await?;
@@ -2066,6 +2800,22 @@ async fn owned_clone(app: &Arc<App>, data: &str, user_id: i64) -> Option<CloneRo
     let id: i64 = data.rsplit(':').next()?.parse().ok()?;
     let clone = app.db.clone_by_id(id).await?;
     (clone.owner_id == user_id).then_some(clone)
+}
+
+/// Resolve `fsub:<action>:<clone_id>:<channel_id>` with ownership check.
+async fn owned_fsub_channel(
+    app: &Arc<App>,
+    data: &str,
+    user_id: i64,
+) -> Option<(CloneRow, i64)> {
+    let parts: Vec<&str> = data.split(':').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let clone_id: i64 = parts[2].parse().ok()?;
+    let channel_id: i64 = parts[3].parse().ok()?;
+    let clone = app.db.clone_by_id(clone_id).await?;
+    (clone.owner_id == user_id).then_some((clone, channel_id))
 }
 
 async fn handle_genlink_callback(
@@ -2178,6 +2928,7 @@ async fn main() -> Result<()> {
         clone_cache: RwLock::new(HashMap::new()),
         seen_users: Mutex::new(HashSet::new()),
         seen_clone_users: Mutex::new(HashSet::new()),
+        main_fsub_channel: Mutex::new(None),
     });
     tokio::spawn(supervisor(app.clone(), supervisor_rx));
 

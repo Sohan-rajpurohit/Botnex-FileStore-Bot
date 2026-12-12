@@ -112,7 +112,7 @@ Buttons:
 
 ### 9. Customize Clone (tap a clone)
 Grid layout; v0.1 ships the marked ones, rest come later:
-- [START MSG] [FORCE SUB]            (later)
+- [START MSG] (later) [FORCE SUB]    (live)
 - [MODERATORS] [AUTO DELETE]         (later)
 - [NO FORWARD] [ACCESS TOKEN]        (later)
 - [MODE] [DEACTIVATE]                (later)
@@ -161,6 +161,39 @@ always work.)
 ### 13. Visitor opens link
 Bot sends the stored file(s) directly. No extra buttons in v0.1.
 
+### 13a. Force sub (clone owner, main bot → Customize → Force sub)
+Up to 10 channels per clone. List shows count (x/10) and one button
+per channel (title, "(request)" suffix in request mode).
+Buttons: [channel…], [ADD CHANNEL] (hidden at 10), [BACK]
+Channel screen: title, id, mode; [TOGGLE MODE], [REMOVE] (danger), [BACK]
+Modes: Direct join = user must be a member. Request to join = sending
+a join request passes immediately, no approval wait (bot records
+chat_join_request updates; clone must be admin in the channel).
+Add flow: make the clone bot admin in the channel, then forward a
+message from it to the main bot or send @username / -100… id.
+Clone must be admin or the channel is rejected. Duplicates rejected.
+
+### 13b. Force sub gate (visitor, clone bot)
+If channels are set and the visitor has not satisfied all of them
+(owner exempt):
+```
+Join required
+
+Join these channels first:
+• {channel title}
+...
+
+Then tap Try again to get your files.
+```
+Buttons: [JOIN {title}] (url, per missing channel) / [TRY AGAIN]
+(fsub:retry:<code>)
+
+### 13c. Main bot force sub (everyone except owner)
+Main bot always requires membership of @Purohit_Bots. Non-members get
+the join screen on any message/button: [JOIN @PUROHIT_BOTS] (url) /
+[TRY AGAIN] (main:retry). A sent join request also passes. If the bot
+cannot check membership it fails open.
+
 ### 14. Invalid link
 ```
 ⚠️ This link is not valid. Ask the person who shared it for a fresh link.
@@ -174,7 +207,10 @@ through /genlink (and /batch later).
 menu:home, help, about, settings, stats, clone:new, clone:list,
 clone:view:<id>, clone:restart:<id>, clone:stats:<id>,
 clone:del:<id>, clone:del_yes:<id>, flow:cancel, later,
-genlink:generate, genlink:cancel, genlink:pause, genlink:resume
+genlink:generate, genlink:cancel, genlink:pause, genlink:resume,
+fsub:view:<id>, fsub:add:<id>, fsub:chan:<clone>:<channel>,
+fsub:mode:<clone>:<channel>, fsub:remove:<clone>:<channel>,
+fsub:retry:<code>, main:retry
 Deep-link payload: file code only.
 
 ## Commands (BotFather list)
