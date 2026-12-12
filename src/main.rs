@@ -25,6 +25,8 @@ use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GENLINK_TTL_SECS: i64 = 5 * 60;
+const BATCH_TTL_SECS: i64 = 5 * 60;
+const BATCH_MAX_MESSAGES: i64 = 200;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -413,7 +415,12 @@ impl SqliteDb {
                  PRIMARY KEY (clone_id, channel_id, user_id));
              CREATE TABLE IF NOT EXISTS awaiting_action (
                  user_id INTEGER PRIMARY KEY, action TEXT NOT NULL,
-                 clone_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);",
+                 clone_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS batch_sessions (
+                 clone_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                 channel_id INTEGER, first_id INTEGER,
+                 expires_at INTEGER NOT NULL,
+                 PRIMARY KEY (clone_id, user_id));",
         )?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -527,6 +534,7 @@ impl SqliteDb {
         );
         let _ = conn.execute("DELETE FROM links WHERE clone_id = ?1", params![id]);
         let _ = conn.execute("DELETE FROM clone_users WHERE clone_id = ?1", params![id]);
+        let _ = conn.execute("DELETE FROM batch_sessions WHERE clone_id = ?1", params![id]);
         let _ = conn.execute("DELETE FROM clones WHERE id = ?1", params![id]);
     }
 
@@ -695,6 +703,48 @@ impl SqliteDb {
         let conn = self.0.lock().await;
         let _ = conn.execute(
             "DELETE FROM genlink_sessions WHERE clone_id=?1 AND user_id=?2",
+            params![clone_id, user_id],
+        );
+    }
+    async fn batch_get(&self, clone_id: i64, user_id: i64) -> Option<BatchSession> {
+        let conn = self.0.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT channel_id, first_id, expires_at
+                 FROM batch_sessions WHERE clone_id=?1 AND user_id=?2",
+                params![clone_id, user_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some(BatchSession {
+            channel_id: row.0,
+            first_id: row.1,
+            expires_at: row.2,
+        })
+    }
+    async fn batch_put(&self, clone_id: i64, user_id: i64, s: &BatchSession) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO batch_sessions
+                 (clone_id, user_id, channel_id, first_id, expires_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(clone_id,user_id) DO UPDATE SET
+                 channel_id=?3, first_id=?4, expires_at=?5",
+            params![clone_id, user_id, s.channel_id, s.first_id, s.expires_at],
+        );
+    }
+    async fn batch_delete(&self, clone_id: i64, user_id: i64) {
+        let conn = self.0.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM batch_sessions WHERE clone_id=?1 AND user_id=?2",
             params![clone_id, user_id],
         );
     }
@@ -944,6 +994,7 @@ impl MongoDb {
             .await;
         let _ = self.coll("links").delete_many(doc! { "clone_id": id }).await;
         let _ = self.coll("clone_users").delete_many(doc! { "clone_id": id }).await;
+        let _ = self.coll("batch_sessions").delete_many(doc! { "clone_id": id }).await;
         let _ = self.coll("clones").delete_one(doc! { "id": id }).await;
     }
 
@@ -1078,6 +1129,47 @@ impl MongoDb {
     async fn genlink_delete(&self, clone_id: i64, user_id: i64) {
         let _ = self
             .coll("genlink_sessions")
+            .delete_one(mongodb::bson::doc! { "_id": format!("{clone_id}:{user_id}") })
+            .await;
+    }
+    async fn batch_get(&self, clone_id: i64, user_id: i64) -> Option<BatchSession> {
+        use mongodb::bson::doc;
+        let d = self
+            .coll("batch_sessions")
+            .find_one(doc! { "_id": format!("{clone_id}:{user_id}") })
+            .await
+            .ok()
+            .flatten()?;
+        Some(BatchSession {
+            channel_id: d.get_i64("channel_id").ok(),
+            first_id: d.get_i64("first_id").ok(),
+            expires_at: d.get_i64("expires_at").unwrap_or(0),
+        })
+    }
+    async fn batch_put(&self, clone_id: i64, user_id: i64, s: &BatchSession) {
+        use mongodb::bson::{doc, Bson};
+        let opt = |v: Option<i64>| match v {
+            Some(n) => Bson::Int64(n),
+            None => Bson::Null,
+        };
+        let _ = self
+            .coll("batch_sessions")
+            .update_one(
+                doc! { "_id": format!("{clone_id}:{user_id}") },
+                doc! { "$set": {
+                    "clone_id": clone_id,
+                    "user_id": user_id,
+                    "channel_id": opt(s.channel_id),
+                    "first_id": opt(s.first_id),
+                    "expires_at": s.expires_at,
+                }},
+            )
+            .upsert(true)
+            .await;
+    }
+    async fn batch_delete(&self, clone_id: i64, user_id: i64) {
+        let _ = self
+            .coll("batch_sessions")
             .delete_one(mongodb::bson::doc! { "_id": format!("{clone_id}:{user_id}") })
             .await;
     }
@@ -1248,6 +1340,9 @@ impl Db {
     delegate!(genlink_get, Option<GenlinkSession>, clone_id: i64, user_id: i64);
     delegate!(genlink_put, (), clone_id: i64, user_id: i64, s: &GenlinkSession);
     delegate!(genlink_delete, (), clone_id: i64, user_id: i64);
+    delegate!(batch_get, Option<BatchSession>, clone_id: i64, user_id: i64);
+    delegate!(batch_put, (), clone_id: i64, user_id: i64, s: &BatchSession);
+    delegate!(batch_delete, (), clone_id: i64, user_id: i64);
     delegate!(list_fsubs, Vec<(i64, String, String, String)>, clone_id: i64);
     delegate!(add_fsub, (), clone_id: i64, channel_id: i64, title: &str, link: &str, mode: &str);
     delegate!(remove_fsub, (), clone_id: i64, channel_id: i64);
@@ -1295,6 +1390,14 @@ fn decrypt_token(key: &[u8; 32], stored: &str) -> Result<String> {
 enum BotKind {
     Main,
     Clone { clone_id: i64, owner_id: i64 },
+}
+
+#[derive(Clone)]
+struct BatchSession {
+    /// Set once the FIRST message is forwarded; None while waiting for it.
+    channel_id: Option<i64>,
+    first_id: Option<i64>,
+    expires_at: i64,
 }
 
 #[derive(Clone)]
@@ -1642,6 +1745,7 @@ async fn start_clone_inner(
         &[
             ("start", "Start the bot"),
             ("genlink", "Store files and get a shareable link"),
+            ("batch", "Store a range of channel messages"),
             ("settings", "Your settings"),
             ("help", "Help"),
         ],
@@ -2057,6 +2161,26 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
         return create_clone_from_token(app, bot, msg, &text).await;
     }
 
+    // Active /batch session waits for forwarded channel messages
+    // (clone owner only). Checked before /genlink so forwards meant
+    // for the batch are never swallowed by a genlink session.
+    if let BotKind::Clone { clone_id, owner_id } = kind {
+        if command.is_none() && user_id == owner_id {
+            if let Some(session) = app.db.batch_get(clone_id, user_id).await {
+                if now_epoch() > session.expires_at {
+                    app.db.batch_delete(clone_id, user_id).await;
+                    bot.send(chat_id, "⌛ Your /batch session expired.\nSend /batch to start again.", None)
+                        .await?;
+                    return Ok(());
+                }
+                return handle_batch_forward(
+                    app, bot, clone_id, owner_id, chat_id, user_id, msg, session,
+                )
+                .await;
+            }
+        }
+    }
+
     // Active /genlink session collects stored messages (clone owner only).
     // Sessions live in the database: restart-safe and multi-instance safe.
     if let BotKind::Clone { clone_id, owner_id } = kind {
@@ -2133,6 +2257,7 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                     bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
                     return Ok(());
                 }
+                app.db.batch_delete(clone_id, user_id).await;
                 let mut session = GenlinkSession {
                     items: Vec::new(),
                     paused: false,
@@ -2152,7 +2277,58 @@ async fn handle_message(app: &Arc<App>, bot: &Bot, kind: BotKind, msg: &Value) -
                 app.db.genlink_put(clone_id, user_id, &session).await;
             }
         },
-        Some("batch" | "shortener" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
+        Some("batch") => match kind {
+            BotKind::Main => {
+                bot.send(
+                    chat_id,
+                    "Files are stored in clone bots, not here.\nCreate your own clone first.",
+                    Some(kb(vec![vec![cb("Create my own clone", "clone:new")]])),
+                )
+                .await?;
+            }
+            BotKind::Clone { clone_id, owner_id } => {
+                if user_id != owner_id {
+                    bot.send(chat_id, "Only the bot owner can store\nfiles here.", None).await?;
+                    return Ok(());
+                }
+                app.db.genlink_delete(clone_id, user_id).await;
+                app.db
+                    .batch_put(
+                        clone_id,
+                        user_id,
+                        &BatchSession {
+                            channel_id: None,
+                            first_id: None,
+                            expires_at: now_epoch() + BATCH_TTL_SECS,
+                        },
+                    )
+                    .await;
+                let (text, keyboard) = batch_first_screen();
+                bot.send(chat_id, &text, Some(keyboard)).await?;
+            }
+        },
+        Some("cancel") => {
+            let mut cancelled = false;
+            if let BotKind::Clone { clone_id, owner_id } = kind {
+                if user_id == owner_id
+                    && app.db.batch_get(clone_id, user_id).await.is_some()
+                {
+                    app.db.batch_delete(clone_id, user_id).await;
+                    cancelled = true;
+                }
+            }
+            bot.send(
+                chat_id,
+                if cancelled {
+                    "❌ Batch cancelled."
+                } else {
+                    "Nothing to cancel."
+                },
+                None,
+            )
+            .await?;
+        }
+        Some("shortener" | "special_link" | "universal_link" | "broadcast" | "ban" | "unban") => {
             bot.send(chat_id, "This feature is coming in a\nlater update.", None).await?;
         }
         Some(_) => {
@@ -2188,6 +2364,253 @@ fn genlink_counter_screen(count: usize, paused: bool) -> (String, Value) {
         vec![cb("Cancel", "genlink:cancel"), pause_btn],
     ]);
     (text, keyboard)
+}
+
+
+fn batch_cancel_kb() -> Value {
+    kb(vec![vec![cb("Cancel", "batch:cancel")]])
+}
+
+fn batch_first_screen() -> (String, Value) {
+    let text = format!(
+        "<b>{}</b>\n\nForward the <b>FIRST</b> message of the\nbatch from your channel, then forward\nthe <b>LAST</b> message.\n\nThis bot must be an admin in\nthat channel. Up to {} messages.",
+        sc("Batch link"),
+        BATCH_MAX_MESSAGES
+    );
+    (text, batch_cancel_kb())
+}
+
+/// Channel + message id a message was forwarded from, if any.
+/// Supports both `forward_origin` (current Bot API) and the legacy
+/// `forward_from_chat` / `forward_from_message_id` fields.
+fn forwarded_channel_ref(msg: &Value) -> Option<(i64, i64, String)> {
+    let origin = &msg["forward_origin"];
+    if origin["type"].as_str() == Some("channel") {
+        let chat = &origin["chat"];
+        return Some((
+            chat["id"].as_i64()?,
+            origin["message_id"].as_i64()?,
+            chat["title"].as_str().unwrap_or("Channel").to_string(),
+        ));
+    }
+    let chat = &msg["forward_from_chat"];
+    if chat["type"].as_str() == Some("channel") {
+        return Some((
+            chat["id"].as_i64()?,
+            msg["forward_from_message_id"].as_i64()?,
+            chat["title"].as_str().unwrap_or("Channel").to_string(),
+        ));
+    }
+    None
+}
+
+/// Like `extract_payload`, but channel text posts starting with "/"
+/// are stored too (they are content, not commands).
+fn extract_batch_payload(msg: &Value) -> Option<Value> {
+    if let Some(payload) = extract_payload(msg) {
+        return Some(payload);
+    }
+    msg["text"]
+        .as_str()
+        .map(|text| json!({ "kind": "text", "text": text }))
+}
+
+fn share_url(link: &str) -> String {
+    format!(
+        "https://t.me/share/url?url={}",
+        link.replace(':', "%3A")
+            .replace('/', "%2F")
+            .replace('?', "%3F")
+            .replace('=', "%3D")
+    )
+}
+
+/// Save a link under a fresh random code, retrying on collision.
+async fn save_link_retry(
+    app: &Arc<App>,
+    clone_id: i64,
+    owner_id: i64,
+    items: &[Value],
+) -> Option<String> {
+    for _ in 0..5 {
+        let code = random_code(12);
+        if app.db.save_link(&code, clone_id, owner_id, items).await.is_ok() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Owner forwarded a message during /batch: first one pins the channel
+/// and start id, second one triggers collection of the whole range.
+#[allow(clippy::too_many_arguments)]
+async fn handle_batch_forward(
+    app: &Arc<App>,
+    bot: &Bot,
+    clone_id: i64,
+    owner_id: i64,
+    chat_id: i64,
+    user_id: i64,
+    msg: &Value,
+    mut session: BatchSession,
+) -> Result<()> {
+    let waiting_for_first = session.channel_id.is_none();
+    let Some((channel_id, message_id, title)) = forwarded_channel_ref(msg) else {
+        bot.send(
+            chat_id,
+            if waiting_for_first {
+                "⚠️ That is not a forwarded channel\nmessage. Forward the FIRST message\nof the batch from your channel."
+            } else {
+                "⚠️ That is not a forwarded channel\nmessage. Forward the LAST message\nfrom the same channel."
+            },
+            Some(batch_cancel_kb()),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    if waiting_for_first {
+        session.channel_id = Some(channel_id);
+        session.first_id = Some(message_id);
+        session.expires_at = now_epoch() + BATCH_TTL_SECS;
+        app.db.batch_put(clone_id, user_id, &session).await;
+        bot.send(
+            chat_id,
+            &format!(
+                "<b>{}</b>\n\nFirst message noted from <b>{}</b>.\nNow forward the <b>LAST</b> message\nof the batch from the same channel.",
+                sc("Batch link"),
+                esc(&title)
+            ),
+            Some(batch_cancel_kb()),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let first_channel = session.channel_id.unwrap_or(0);
+    let first_id = session.first_id.unwrap_or(0);
+    if channel_id != first_channel {
+        bot.send(
+            chat_id,
+            "⚠️ That message is from a different\nchannel. Forward the LAST message\nfrom the same channel as the first.",
+            Some(batch_cancel_kb()),
+        )
+        .await?;
+        return Ok(());
+    }
+    if message_id < first_id {
+        bot.send(
+            chat_id,
+            "⚠️ The last message comes before\nthe first one. Forward a message\nafter the first, from the same channel.",
+            Some(batch_cancel_kb()),
+        )
+        .await?;
+        return Ok(());
+    }
+    let total = message_id - first_id + 1;
+    if total > BATCH_MAX_MESSAGES {
+        app.db.batch_delete(clone_id, user_id).await;
+        bot.send(
+            chat_id,
+            &format!(
+                "⚠️ That range has {total} messages.\nA batch can hold up to {} messages.\nSend /batch and pick a smaller range.",
+                BATCH_MAX_MESSAGES
+            ),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Session ends here; collection below is one shot.
+    app.db.batch_delete(clone_id, user_id).await;
+    let progress = bot
+        .send(
+            chat_id,
+            &format!(
+                "<b>{}</b>\n\nStoring {total} message(s) from\n<b>{}</b>…",
+                sc("Batch link"),
+                esc(&title)
+            ),
+            None,
+        )
+        .await?;
+    let progress_id = progress["message_id"].as_i64().unwrap_or(0);
+
+    // The Bot API cannot read channel history, so each message is
+    // forwarded to the owner's chat (forwardMessage returns the full
+    // message with its file_id; copyMessage returns only an id), the
+    // payload is extracted, and the copy is deleted right away.
+    let mut items: Vec<Value> = Vec::new();
+    let mut skipped: i64 = 0;
+    for mid in first_id..=message_id {
+        match bot
+            .call(
+                "forwardMessage",
+                json!({
+                    "chat_id": chat_id,
+                    "from_chat_id": channel_id,
+                    "message_id": mid,
+                }),
+            )
+            .await
+        {
+            Ok(copied) => {
+                if let Some(copy_id) = copied["message_id"].as_i64() {
+                    let _ = bot
+                        .call(
+                            "deleteMessage",
+                            json!({ "chat_id": chat_id, "message_id": copy_id }),
+                        )
+                        .await;
+                }
+                match extract_batch_payload(&copied) {
+                    Some(payload) => items.push(payload),
+                    None => skipped += 1,
+                }
+            }
+            // Deleted / service / protected message: skip and count it.
+            Err(_) => skipped += 1,
+        }
+    }
+
+    if items.is_empty() {
+        bot.edit(
+            chat_id,
+            progress_id,
+            "⚠️ No messages could be stored.\nMake sure this bot is an admin in\nthe channel, then send /batch again.",
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+    let stored = items.len();
+    let Some(code) = save_link_retry(app, clone_id, owner_id, &items).await else {
+        bot.edit(
+            chat_id,
+            progress_id,
+            "⚠️ The link could not be saved.\nSend /batch and try again.",
+            None,
+        )
+        .await?;
+        return Ok(());
+    };
+    let link = format!("https://t.me/{}?start={code}", bot.username);
+    let skipped_note = if skipped > 0 {
+        format!("\nSkipped: {skipped} (deleted or unsupported)")
+    } else {
+        String::new()
+    };
+    bot.edit(
+        chat_id,
+        progress_id,
+        &format!(
+            "✅ Stored {stored} message(s).{skipped_note}\n\nHere is your link:\n{link}"
+        ),
+        Some(kb(vec![vec![url_btn("➦ Share URL", &share_url(&link))]])),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Owner sent a channel for force-sub: resolve it with the CLONE bot and
@@ -2784,6 +3207,21 @@ async fn handle_callback(
                 }
             }
         }
+        "batch:cancel" => {
+            if let BotKind::Clone { clone_id, owner_id } = kind {
+                if user_id == owner_id {
+                    app.db.batch_delete(clone_id, user_id).await;
+                    bot.answer(callback_id, Some("Cancelled."), false).await;
+                    bot.edit(chat_id, message_id, "❌ Batch cancelled.", None).await?;
+                } else {
+                    bot.answer(callback_id, Some("Only the bot owner can do this."), true)
+                        .await;
+                }
+            } else {
+                bot.answer(callback_id, Some("Use /batch inside your clone bot."), true)
+                    .await;
+            }
+        }
         _ if data.starts_with("genlink:") => {
             handle_genlink_callback(app, bot, kind, callback_id, &data, user_id, chat_id, message_id)
                 .await?;
@@ -2869,19 +3307,19 @@ async fn handle_genlink_callback(
                 Some(s) if !s.items.is_empty() => {
                     app.db.genlink_delete(clone_id, user_id).await;
                     // Random code (never a raw file_id), retry on collision.
-                    let mut code = random_code(12);
-                    for _ in 0..5 {
-                        match app.db.save_link(&code, clone_id, owner_id, &s.items).await {
-                            Ok(()) => break,
-                            Err(_) => code = random_code(12),
-                        }
-                    }
+                    let Some(code) =
+                        save_link_retry(app, clone_id, owner_id, &s.items).await
+                    else {
+                        bot.answer(
+                            callback_id,
+                            Some("The link could not be saved. Try again."),
+                            true,
+                        )
+                        .await;
+                        return Ok(());
+                    };
                     let link = format!("https://t.me/{}?start={code}", bot.username);
-                    let share = format!(
-                        "https://t.me/share/url?url={}",
-                        link.replace(':', "%3A").replace('/', "%2F")
-                            .replace('?', "%3F").replace('=', "%3D")
-                    );
+                    let share = share_url(&link);
                     bot.answer(callback_id, Some("Link generated ✅"), false).await;
                     bot.edit(
                         chat_id,

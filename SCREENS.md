@@ -201,7 +201,39 @@ cannot check membership it fails open.
 
 ### 15. Bare file sent to clone
 Ignored silently, Storing happens only
-through /genlink (and /batch later).
+through /genlink and /batch.
+
+### 16. /batch (clone owner only)
+```
+Batch link
+
+Forward the FIRST message of the
+batch from your channel, then forward
+the LAST message.
+
+This bot must be an admin in
+that channel. Up to 200 messages.
+```
+Buttons: [CANCEL] (batch:cancel; /cancel also aborts)
+First forward pins channel + start id, bot asks for the LAST
+message from the same channel. Non-forwarded / wrong-channel /
+earlier messages get a hint and the session keeps waiting.
+Range over 200 messages: error, session aborted.
+Collection: each message in range is forwarded to the owner,
+payload extracted, copy deleted; deleted/unsupported messages
+are skipped and counted. Result edits the progress message:
+```
+✅ Stored {n} message(s).
+Skipped: {k} (deleted or unsupported)
+
+Here is your link:
+https://t.me/YourFileStoreBot?start=<code>
+```
+Buttons: [➦ SHARE URL]
+Session expires after 5 minutes (refreshed after the first
+forward). Non-owner gets the same owner-only reply as /genlink;
+main bot /batch replies files are stored in clones. Force sub
+gate applies on delivery like any other link.
 
 ## Callback data (stable, <=64 bytes)
 menu:home, help, about, settings, stats, clone:new, clone:list,
@@ -210,9 +242,9 @@ clone:del:<id>, clone:del_yes:<id>, flow:cancel, later,
 genlink:generate, genlink:cancel, genlink:pause, genlink:resume,
 fsub:view:<id>, fsub:add:<id>, fsub:chan:<clone>:<channel>,
 fsub:mode:<clone>:<channel>, fsub:remove:<clone>:<channel>,
-fsub:retry:<code>, main:retry
+fsub:retry:<code>, main:retry, batch:cancel
 Deep-link payload: file code only.
 
 ## Commands (BotFather list)
 Main bot: start, settings, help
-Clone bot: start, genlink, settings, help
+Clone bot: start, genlink, batch, settings, help

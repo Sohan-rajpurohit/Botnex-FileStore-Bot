@@ -1,9 +1,21 @@
-# BotNex FileStore Bot
+# BotNex FileStore Bot — Telegram File Store Bot in Rust
 
-Open-source Telegram File Store bot written in **Rust**, by Purohit_Bots.
+![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)
+![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
+![Telegram Bot](https://img.shields.io/badge/Telegram-Bot-2CA5E0)
 
-Create your own File Store bot from a BotFather token — no coding needed.
+Open-source **Telegram File Store bot** written in **Rust**, by Purohit_Bots.
+Create your own file store clone bot from a BotFather token — no coding
+needed. Store files, generate shareable `/genlink` and `/batch` links, and
+protect them with **force-sub** (up to 10 channels, Join and Request to
+Join modes). Webhook mode with MongoDB or SQLite scales to thousands of
+users and thousands of clones from a single binary.
+
 The main bot is only a **Clone Manager**; the file store lives in your clone.
+
+**Keywords:** telegram file store bot, file store bot, clone bot, genlink,
+batch link, force sub bot, request to join, telegram file sharing bot,
+rust telegram bot, open source telegram bot.
 
 ## Try the live bot
 
@@ -47,6 +59,12 @@ at 512 in flight), database-backed `/genlink` sessions (restart-safe,
 multi-instance safe), flood-wait (`retry_after`) handling, and a clone
 cache for webhook routing. Run multiple instances behind a load balancer
 with MongoDB + webhooks for horizontal scale.
+
+## Batch links
+
+Clone owners can run `/batch`, forward the first and last message from
+their channel, and get one shareable link for the whole range (up to 200
+messages). Files are delivered in order, behind the same force-sub gate.
 
 ## Force Sub
 
